@@ -1,0 +1,80 @@
+﻿Montager Quest Proprietary License
+Copyright (c) 2026 Oleksandr (metel.sky12@gmail.com, djkif1212@gmail.com)
+All rights reserved.
+
+Цей файл — робочий чорновик умов використання. Для серйозних комерційних угод
+краще узгодити текст з юристом. This is a working draft, not formal legal advice.
+
+
+UKRAINIAN
+---------
+
+1. Права
+   Автор зберігає всі права на програмне забезпечення Montager Quest
+   (код, збірки, документацію в цьому репозиторії), далі — «ПЗ».
+
+2. Дозволено без окремого договору (некомерційно)
+   - переглядати код;
+   - запускати ПЗ для особистих / навчальних цілей;
+   - робити форк або копію для власного некомерційного використання;
+   - пропонувати правки автору (pull request), якщо репозиторій це дозволяє.
+
+3. Заборонено без письмової згоди автора
+   - продавати ПЗ, збірки, модифікації або продукти «на базі» ПЗ;
+   - надавати платний доступ, підписку, ліцензії третім особам;
+   - використовувати ПЗ як основну частину комерційного сервісу чи продукту;
+   - прибирати цей файл LICENSE або приховувати авторство.
+
+4. Комерційне використання / продаж
+   Будь-яке комерційне використання або продаж ПЗ (чи похідних робіт)
+   дозволене лише після письмової угоди з автором.
+   У такій угоді сторони фіксують частку автора від доходу
+   (за замовчуванням орієнтир: не менше 30% від валового виторгу
+   від продажу / підписки / ліцензій, пов’язаних із ПЗ або його модифікаціями,
+   якщо інше не погоджено письмово).
+
+5. Контакт для комерційних запитів
+   Email: metel.sky12@gmail.com
+          djkif1212@gmail.com
+
+6. Відмова від гарантій
+   ПЗ надається «як є», без гарантій. Автор не відповідає за збитки
+   від використання ПЗ, наскільки це дозволяє закон.
+
+
+ENGLISH
+-------
+
+1. Rights
+   The author retains all rights to the Montager Quest software
+   (source, builds, and docs in this repository), the “Software”.
+
+2. Allowed without a separate agreement (non-commercial)
+   - view the source;
+   - run the Software for personal / educational use;
+   - fork or copy for your own non-commercial use;
+   - propose changes to the author (e.g. pull requests), if enabled.
+
+3. Not allowed without the author’s prior written consent
+   - sell the Software, builds, modifications, or products based on it;
+   - offer paid access, subscriptions, or sublicenses to third parties;
+   - use the Software as a core part of a commercial product or service;
+   - remove this LICENSE file or conceal authorship.
+
+4. Commercial use / sales
+   Any commercial use or sale of the Software (or derivatives) requires
+   a written agreement with the author.
+   That agreement must set the author’s share of revenue
+   (default guideline: at least 30% of gross proceeds from sales /
+   subscriptions / licenses related to the Software or its modifications,
+   unless otherwise agreed in writing).
+
+5. Commercial contact
+   Email: metel.sky12@gmail.com
+          djkif1212@gmail.com
+
+6. No warranty
+   The Software is provided “AS IS”, without warranty of any kind.
+   To the maximum extent permitted by law, the author is not liable
+   for damages arising from use of the Software.
+

@@ -1,0 +1,14 @@
+.venv/
+.venv-build/
+__pycache__/
+*.py[cod]
+dist/
+build/
+Portable/
+.tmp.driveupload/
+.DS_Store
+._*
+*.egg-info/
+.pytest_cache/
+.cache/
+*.spec.bak
