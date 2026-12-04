@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 set "ROOT=%~dp0"
-set "QB_PYW=C:\Users\djkif\Desktop\quest_builder\build\windows\QuestBuilder\runtime\pythonw.exe"
-set "QB_PY=C:\Users\djkif\Desktop\quest_builder\build\windows\QuestBuilder\runtime\python.exe"
+set "QB_PYW=C:\projects\quest_builder\build\windows\QuestBuilder\runtime\pythonw.exe"
+set "QB_PY=C:\projects\quest_builder\build\windows\QuestBuilder\runtime\python.exe"
 
 if exist "%QB_PYW%" (
   start "" "%QB_PYW%" "%ROOT%main.py" %*

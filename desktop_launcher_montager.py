@@ -9,8 +9,8 @@ from pathlib import Path
 def _candidates() -> list[tuple[Path, Path]]:
     desktop = Path.home() / "Desktop"
     roots = [
+        Path(r"C:\projects\Quest_montager\Portable"),
         desktop / "Quest_montager" / "Portable",
-        Path(r"C:\Users\djkif\Desktop\Quest_montager\Portable"),
     ]
     if getattr(sys, "frozen", False):
         here = Path(sys.executable).resolve().parent

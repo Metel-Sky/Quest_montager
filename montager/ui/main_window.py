@@ -310,8 +310,15 @@ from montager.media_proxy import (
     is_heavy_source,
     needs_preview_proxy,
     probe_codecs,
+    wants_scrub_proxy,
 )
-from montager.media_thumb import FILM_H, FILM_W, media_bin_icon
+from montager.media_thumb import (
+    FILM_H,
+    FILM_W,
+    MediaIconStore,
+    media_bin_icon,
+    placeholder_bin_icon,
+)
 from montager.models import (
     CANVAS_ASPECT_PRESETS,
     FRAME_AREA,
@@ -331,12 +338,17 @@ from montager.project import Project
 from montager.timeline.widget import TimelineWidget
 from montager.ui import icons as tool_icons
 from montager.ui.crop_overlay import CropOverlay
+from montager.ui.format_toggle import FormatToggleSwitch
 from montager.ui.mask_overlay import MaskOverlay, OverlayMask, natural_image_norm
 from montager.ui.style import PANEL_BG, build_app_style
 from montager.waveform import WaveformStore
 
 
 VIDEO_FILTER = "Відео (*.mp4 *.webm *.mov *.mkv *.m4v *.avi);;Усі файли (*.*)"
+EXPORT_FILTER = (
+    "WebM — малий розмір для гри (*.webm);;MP4 — сумісність (*.mp4)"
+)
+EXPORT_EXTENSIONS = {".webm", ".mp4"}
 
 
 def _fmt_ms(ms: int) -> str:
@@ -376,8 +388,13 @@ class MainWindow(QMainWindow):
         self.project = Project()
         self.filmstrip = FilmstripStore(self)
         self.proxy_store = ProxyStore(self)
+        # ready = short head proxy (Play in seconds); finished = full scrub proxy
+        self.proxy_store.ready.connect(self._on_proxy_ready)
         self.proxy_store.finished.connect(self._on_proxy_ready)
         self.proxy_store.failed.connect(self._on_proxy_failed)
+        self.proxy_store.progress.connect(self._on_proxy_progress)
+        self.media_icons = MediaIconStore(self)
+        self.media_icons.ready.connect(self._on_media_icon_ready)
         self._play_when_proxy_ready: set[str] = set()
         self._codec_cache: dict[str, dict[str, str]] = {}
         self._crop_editing = False
@@ -1153,6 +1170,30 @@ class MainWindow(QMainWindow):
         self.mask_combo.activated.connect(self._on_mask_add)
         props_l.addWidget(self.mask_combo)
 
+        format_row = QHBoxLayout()
+        format_row.setContentsMargins(0, 4, 0, 2)
+        format_row.setSpacing(10)
+        format_labels = QVBoxLayout()
+        format_labels.setContentsMargins(0, 0, 0, 0)
+        format_labels.setSpacing(0)
+        lbl_format = QLabel("Формат")
+        lbl_format.setObjectName("formatTitleLine")
+        lbl_format.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lbl_save = QLabel("збереження")
+        lbl_save.setObjectName("formatTitleLine")
+        lbl_save.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        format_labels.addWidget(lbl_format)
+        format_labels.addWidget(lbl_save)
+        format_row.addLayout(format_labels, 0)
+        format_row.addStretch(1)
+        self.export_format_toggle = FormatToggleSwitch(self)
+        self.export_format_toggle.formatChanged.connect(self._on_export_format_toggled)
+        format_row.addWidget(
+            self.export_format_toggle, 0, Qt.AlignmentFlag.AlignVCenter
+        )
+        props_l.addLayout(format_row)
+        self._sync_export_format_toggle()
+
         props_l.addStretch(1)
         top.addWidget(props)
 
@@ -1416,14 +1457,50 @@ class MainWindow(QMainWindow):
         self._sync_effects_list()
 
     def _media_bin_icon_cached(self, item: MediaItem):
+        """Return cached poster or a placeholder; real thumb loads in a worker."""
         cover_ms = getattr(item, "cover_ms", 150)
         key = (item.path, int(cover_ms))
         cached = self._media_icon_cache.get(key)
         if cached is not None:
             return cached
-        icon_pm = media_bin_icon(item.path, item.playable_path(), cover_ms=cover_ms)
-        self._media_icon_cache[key] = icon_pm
-        return icon_pm
+        # Images are cheap — keep sync. Video posters go async (ffmpeg).
+        if is_mask_image_path(item.path):
+            try:
+                icon_pm = media_bin_icon(item.path, item.playable_path(), cover_ms=cover_ms)
+            except Exception:
+                icon_pm = placeholder_bin_icon()
+            self._media_icon_cache[key] = icon_pm
+            return icon_pm
+        self.media_icons.request(
+            item.path, item.playable_path(), cover_ms=cover_ms
+        )
+        return placeholder_bin_icon()
+
+    def _on_media_icon_ready(self, source: str, cover_ms: int, pixmap) -> None:
+        self.media_icons.mark_done(source, cover_ms)
+        key = (source, int(cover_ms))
+        self._media_icon_cache[key] = pixmap
+        for i in range(self.source_list.count()):
+            row = self.source_list.item(i)
+            if row is None:
+                continue
+            if row.data(Qt.ItemDataRole.UserRole) == source:
+                row.setIcon(QIcon(pixmap))
+                break
+
+    def _on_proxy_progress(self, source: str, pct: int) -> None:
+        item = self._find_source(source)
+        name = item.name if item else Path(source).name
+        if pct < 25:
+            phase = "швидкий старт"
+        elif pct < 100:
+            phase = "повне прев’ю у фоні"
+        else:
+            phase = "готово"
+        self.statusBar().showMessage(
+            f"Прев’ю {pct}% ({phase}) — {name}",
+            0,
+        )
 
     def _refresh_sources(self) -> None:
         current = self.source_list.currentItem()
@@ -1515,15 +1592,18 @@ class MainWindow(QMainWindow):
         codecs = self._codecs_for(item.path)
         # Only WebM / exotic codecs need a proxy before Qt can play them.
         if needs_preview_proxy(item.path, codecs):
+            codec = (codecs.get("video") or "?").upper()
             self.statusBar().showMessage(
-                f"Готую прев’ю для {item.name} (нестандартний кодек)…",
+                f"Готую прев’ю для {item.name} ({codec} → H.264). "
+                f"Play запрацює після перекодування…",
                 0,
             )
             self.proxy_store.request(item.path)
             return
         item.preview_path = ""
-        # Big camera files: play the original, but do NOT filmstrip/waveform the
-        # whole 2 GB file in ffmpeg — that was freezing the app.
+        # Big files: play original via Qt FFmpeg. Do NOT auto-build a full
+        # scrub proxy (that re-encode hammered CPU on long VP9). Proxy only
+        # on player error / explicit needs_preview_proxy (WMF fallback).
         if is_heavy_source(item.path, codecs):
             return
         self.filmstrip.ensure(item.path, item.path)
@@ -1606,8 +1686,9 @@ class MainWindow(QMainWindow):
         self._pending_show_first_frame = True
         if src is not None and self._waiting_for_proxy(src.path):
             self._play_when_proxy_ready.discard(src.path)
+            codec = (self._codecs_for(src.path).get("video") or "?").upper()
             self.statusBar().showMessage(
-                f"Кліп на смузі. Готую прев’ю для нестандартного кодека…",
+                f"Кліп на смузі. Готую швидкий старт ({codec} → H.264), кілька секунд…",
                 0,
             )
             return
@@ -1629,7 +1710,7 @@ class MainWindow(QMainWindow):
         if clip is not None and self._waiting_for_proxy(clip.source_path):
             self._play_when_proxy_ready.add(str(Path(clip.source_path).resolve()))
             self.statusBar().showMessage(
-                "Ще готую прев’ю для цього кодека — Play стартує автоматично.",
+                "Ще готую швидке прев’ю (VP9→H.264) — Play стартує сам через кілька секунд.",
                 0,
             )
             return
@@ -1660,8 +1741,31 @@ class MainWindow(QMainWindow):
             self._flush_scrub_ui()
             self._flush_player_seek()
             clip, _, _ = self.project.clip_at_playhead()
+            # Mute during scrub so the decoder isn't also resyncing audio.
+            self.audio.setMuted(True)
+            self.audio_b.setMuted(True)
+            # One player only while dragging — dual dissolve seeks freeze hard.
+            self._end_transition_preview()
+            # Scrubbing the original (proxy still cooking) needs fewer seeks.
+            clip, _, _ = self.project.clip_at_playhead()
+            using_proxy = False
+            if clip is not None:
+                item = self._find_source(clip.source_path)
+                using_proxy = bool(
+                    item is not None
+                    and item.preview_path
+                    and Path(item.preview_path).is_file()
+                )
+            self._scrub_seek_timer.setInterval(90 if using_proxy else 180)
+        else:
+            self._scrub_seek_timer.setInterval(90)
+            self._scrub_ui_timer.stop()
+            self._flush_scrub_ui()
+            self._flush_player_seek()
+            clip, _, _ = self.project.clip_at_playhead()
             if clip is not None:
                 self._apply_clip_audio_visual(clip, force_fit=True)
+                self._sync_mask_overlay()
             else:
                 self.audio.setMuted(False)
             self._sync_transition_preview()
@@ -1698,18 +1802,9 @@ class MainWindow(QMainWindow):
             return
         self._scrub_ui_dirty = False
         # Avoid scrolling the whole timeline on every drag pixel — only keep playhead painted.
+        # Mask overlay sync waits until scrub ends (was freezing 6+ min originals).
         self.timeline.update()
         self._update_time_labels()
-        # Mask / framing follow the clip under the playhead, not the selection.
-        self._sync_mask_overlay()
-
-    def _flush_player_seek(self) -> None:
-        if self._pending_player_seek_ms is None:
-            return
-        ms = self._pending_player_seek_ms
-        self._pending_player_seek_ms = None
-        self._apply_playhead_to_player(ms)
-
     def _on_playhead(self, ms: int) -> None:
         if self._syncing_from_player or self._scrubbing:
             self.timeline.ensure_playhead_visible()
@@ -2951,12 +3046,24 @@ class MainWindow(QMainWindow):
         """Live dissolve in the preview for the last N ms before a clip join."""
         t = self.project.playhead_ms if timeline_ms is None else int(timeline_ms)
         zone = self._transition_zone_at(t)
-        if zone is None:
-            was = self._transition_preview_active
-            self._end_transition_preview()
-            if was:
-                clip, _, _ = self.project.clip_at_playhead()
-                if clip is not None:
+        if self._scrubbing:
+            item = self._find_source(clip.source_path)
+            using_proxy = bool(
+                item is not None
+                and item.preview_path
+                and Path(item.preview_path).is_file()
+            )
+            min_delta = 120 if using_proxy else 280
+        else:
+            min_delta = 40
+        if abs(player.position() - source_pos) >= min_delta:
+            player.setPosition(source_pos)
+
+    def _sync_transition_preview(self, timeline_ms: int | None = None) -> None:
+        """Live dissolve in the preview for the last N ms before a clip join."""
+        if self._scrubbing:
+            # Dual-player seeks while dragging lock the UI on long sources.
+            return
                     self._apply_clip_audio_visual(clip)
             return
 
@@ -3026,10 +3133,11 @@ class MainWindow(QMainWindow):
         if clip is None:
             return
         if self._waiting_for_proxy(clip.source_path):
+        if not self._scrubbing and self._transition_zone_at(t) is not None:
+            self._sync_transition_preview(t)
             return
-        play_path = self._playable_path(clip.source_path)
-        url = QUrl.fromLocalFile(play_path)
-        if play_path != self._last_play_path or self.player.source() != url:
+        if not self._scrubbing:
+            self._end_transition_preview()
             self.player.setSource(url)
             self._last_play_path = play_path
             self._apply_clip_audio_visual(clip, force_fit=True)
@@ -3729,8 +3837,9 @@ class MainWindow(QMainWindow):
         Returns final path string, or None if cancelled.
         """
         p = Path(path)
+        preferred = p.suffix.lower() if p.suffix.lower() in EXPORT_EXTENSIONS else ".mp4"
         if not p.suffix:
-            p = p.with_suffix(".mp4")
+            p = p.with_suffix(preferred)
         if not p.exists():
             return str(p)
 
@@ -3775,25 +3884,76 @@ class MainWindow(QMainWindow):
             return None
         final = p.parent / name
         if not final.suffix:
-            final = final.with_suffix(".mp4")
-        elif final.suffix.lower() != ".mp4":
-            final = final.with_suffix(".mp4")
+            final = final.with_suffix(preferred)
+        elif final.suffix.lower() not in EXPORT_EXTENSIONS:
+            final = final.with_suffix(preferred)
         if final.exists():
             final = self._unique_export_path(final)
         return str(final)
 
+    def _export_format_ext(self) -> str:
+        s = self._export_settings()
+        ext = str(s.value("export/last_ext", ".webm") or ".webm").lower()
+        return ext if ext in EXPORT_EXTENSIONS else ".webm"
+
+    def _set_export_format(self, ext: str, *, from_toggle: bool = False) -> None:
+        ext = (ext or ".webm").lower()
+        if ext not in EXPORT_EXTENSIONS:
+            ext = ".webm"
+        self._export_settings().setValue("export/last_ext", ext)
+        if not from_toggle:
+            self.export_format_toggle.blockSignals(True)
+            self.export_format_toggle.setExtension(ext, animate=True)
+            self.export_format_toggle.blockSignals(False)
+        label = "WebM" if ext == ".webm" else "MP4"
+        self.status(f"Формат збереження: {label}")
+
+    def _on_export_format_toggled(self, ext: str) -> None:
+        self._set_export_format(ext, from_toggle=True)
+
+    def _sync_export_format_toggle(self) -> None:
+        ext = self._export_format_ext()
+        self.export_format_toggle.blockSignals(True)
+        self.export_format_toggle.setExtension(ext, animate=False)
+        self.export_format_toggle.blockSignals(False)
+
     def _pick_export_path(self, title: str, default_name: str) -> str | None:
-        path, _ = QFileDialog.getSaveFileName(
+        s = self._export_settings()
+        last_ext = self._export_format_ext()
+        # Prefer last chosen container; keep the suggested stem from default_name.
+        stem = Path(default_name).stem or "export"
+        suggested = self._suggested_export_path(f"{stem}{last_ext}")
+        # last_name in settings may still be *.mp4 — force the preferred container.
+        suggested = str(Path(suggested).with_suffix(last_ext))
+        selected_filter = (
+            "WebM — малий розмір для гри (*.webm)"
+            if last_ext == ".webm"
+            else "MP4 — сумісність (*.mp4)"
+        )
+        path, chosen = QFileDialog.getSaveFileName(
             self,
             title,
-            self._suggested_export_path(default_name),
-            "MP4 (*.mp4)",
+            suggested,
+            EXPORT_FILTER,
+            selected_filter,
             options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not path:
             return None
-        if not path.lower().endswith(".mp4"):
-            path += ".mp4"
+        ext = ".webm"
+        if "MP4" in (chosen or "") or path.lower().endswith(".mp4"):
+            ext = ".mp4"
+        elif path.lower().endswith(".webm"):
+            ext = ".webm"
+        elif "WebM" in (chosen or ""):
+            ext = ".webm"
+        p = Path(path)
+        if p.suffix.lower() not in EXPORT_EXTENSIONS:
+            path = str(p.with_suffix(ext))
+        else:
+            ext = p.suffix.lower()
+        s.setValue("export/last_ext", ext)
+        self._sync_export_format_toggle()
         return self._ask_export_name_if_exists(path)
 
     def _remember_export_path(self, path: str) -> None:
@@ -3801,6 +3961,9 @@ class MainWindow(QMainWindow):
         s = self._export_settings()
         s.setValue("export/last_dir", str(p.parent))
         s.setValue("export/last_name", p.name)
+        if p.suffix.lower() in EXPORT_EXTENSIONS:
+            s.setValue("export/last_ext", p.suffix.lower())
+            self._sync_export_format_toggle()
 
     def show_about(self) -> None:
         text = (

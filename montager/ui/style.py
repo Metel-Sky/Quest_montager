@@ -146,6 +146,13 @@ QLabel#previewZoomLabel {{
   color: #d0d0d6;
   font: 600 11px "Segoe UI";
 }}
+QLabel#formatTitleLine {{
+  background: transparent;
+  color: #d0d0d6;
+  font: 600 12px "Segoe UI";
+  padding: 0px;
+  margin: 0px;
+}}
 QSlider#previewZoomSlider::groove:horizontal {{
   height: 4px;
   background: #3a3b42;

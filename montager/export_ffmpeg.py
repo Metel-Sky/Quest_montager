@@ -27,10 +27,8 @@ def _run(cmd: list[str]) -> None:
         raise RuntimeError(err[-2000:] or "ffmpeg failed")
 
 
-def probe_duration_ms(path: str) -> int:
-    """Read duration from container metadata only — never decode the whole file."""
+def _ffmpeg_probe_text(path: str) -> str:
     exe = ffmpeg_exe()
-    # `-i` alone prints Duration in stderr and exits quickly (no full decode).
     cmd = [exe, "-hide_banner", "-i", path]
     kwargs: dict = {}
     if sys.platform == "win32":
@@ -39,14 +37,68 @@ def probe_duration_ms(path: str) -> int:
         kwargs["startupinfo"] = startup
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.run(cmd, capture_output=True, **kwargs)
-    text = (proc.stderr or b"").decode("utf-8", "replace")
+    return (proc.stderr or b"").decode("utf-8", "replace")
+
+
+def probe_duration_ms(path: str) -> int:
+    """Read duration from container metadata only — never decode the whole file."""
     import re
 
+    text = _ffmpeg_probe_text(path)
     match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if not match:
         return 0
     h, m, s = match.groups()
     return int((int(h) * 3600 + int(m) * 60 + float(s)) * 1000)
+
+
+def probe_video_size(path: str) -> tuple[int, int]:
+    """Return coded width×height from ffmpeg probe, or (0, 0)."""
+    import re
+
+    text = _ffmpeg_probe_text(path)
+    match = re.search(
+        r"Video:.*?,\s*(\d{2,5})x(\d{2,5})\b",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return 0, 0
+    return int(match.group(1)), int(match.group(2))
+
+
+def _even_size(width: int, height: int) -> tuple[int, int]:
+    w = max(2, int(width) - (int(width) % 2))
+    h = max(2, int(height) - (int(height) % 2))
+    return w, h
+
+
+def _timeline_target_size(
+    clips: list[TimelineClip], canvas_aspect: str = ""
+) -> tuple[int, int]:
+    """One shared frame size for every part before concat/xfade.
+
+    Crop/layout filters often yield 1280×718 vs 1280×720 — concat then drops
+    or blacks out later clips. Lock all parts to the project canvas, else the
+    first source size.
+    """
+    sized = canvas_size_for_aspect(str(canvas_aspect or "").strip())
+    if sized is not None:
+        return sized
+    if clips:
+        w, h = probe_video_size(clips[0].source_path)
+        if w >= 16 and h >= 16:
+            return _even_size(w, h)
+    return 1280, 720
+
+
+def _fit_canvas_filters(ow: int, oh: int) -> list[str]:
+    """Letterbox/pillarbox onto a fixed even canvas (no stretch)."""
+    ow, oh = _even_size(ow, oh)
+    return [
+        f"scale={ow}:{oh}:force_original_aspect_ratio=decrease",
+        f"pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2:black",
+    ]
 
 
 def _atempo_chain(speed: float) -> str:
@@ -277,6 +329,7 @@ def _clip_filters(
     *,
     normalize_cfr: bool,
     canvas_aspect: str = "",
+    canvas_size: tuple[int, int] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build video/audio filter chains for one clip (no image overlays)."""
     speed = max(0.25, min(4.0, clip.speed_pct / 100.0))
@@ -314,8 +367,12 @@ def _clip_filters(
         # after keyframe-inaccurate cuts / concat.
         vf.append("fps=30")
 
-    # libx264 + yuv420p requires even width/height.
-    vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    if canvas_size is not None:
+        # Shared timeline size — required so concat/xfade keep every clip.
+        vf.extend(_fit_canvas_filters(canvas_size[0], canvas_size[1]))
+    else:
+        # libx264 + yuv420p requires even width/height.
+        vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
 
     # Mute is handled by the caller with ``-an`` (dropping the track).
     # Here we only build filters for audible audio.
@@ -332,6 +389,73 @@ def _clip_filters(
     return vf, af
 
 
+def _encode_tail(dest_path: Path, *, drop_audio: bool) -> list[str]:
+    """Codec / container args for the final output (MP4 or compact WebM)."""
+    suf = dest_path.suffix.lower()
+    if suf == ".webm":
+        # Aggressive VP9+Opus for quest/game asset size. Slower than x264,
+        # but typically much smaller than CRF-20 MP4.
+        video = [
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "0",
+            "-crf",
+            "36",
+            "-cpu-used",
+            "5",
+            "-row-mt",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-fps_mode",
+            "cfr",
+        ]
+        audio = (
+            ["-an"]
+            if drop_audio
+            else [
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "96k",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+            ]
+        )
+        return [*video, *audio, str(dest_path)]
+
+    video = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-fps_mode",
+        "cfr",
+    ]
+    audio = (
+        ["-an"]
+        if drop_audio
+        else [
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+        ]
+    )
+    return [*video, *audio, "-movflags", "+faststart", str(dest_path)]
+
+
 def export_clip(
     clip: TimelineClip,
     dest: str,
@@ -339,6 +463,7 @@ def export_clip(
     force_reencode: bool = False,
     normalize_cfr: bool = False,
     canvas_aspect: str = "",
+    canvas_size: tuple[int, int] | None = None,
 ) -> None:
     dest_path = Path(dest)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -347,6 +472,9 @@ def export_clip(
     dur = max(0.001, (clip.out_ms - clip.in_ms) / 1000.0)
     speed = max(0.25, min(4.0, clip.speed_pct / 100.0))
     aspect = str(canvas_aspect or "").strip()
+    locked_size = (
+        _even_size(canvas_size[0], canvas_size[1]) if canvas_size is not None else None
+    )
 
     image_masks = _clip_image_masks(clip)
     has_mask = any(
@@ -359,6 +487,7 @@ def export_clip(
         not force_reencode
         and not normalize_cfr
         and not aspect
+        and locked_size is None
         and abs(speed - 1.0) < 0.001
         and not clip.mirror
         and not has_mask
@@ -394,6 +523,7 @@ def export_clip(
         clip,
         normalize_cfr=normalize_cfr or force_reencode,
         canvas_aspect=aspect,
+        canvas_size=locked_size,
     )
     # «Без звуку» / 0% → drop the audio stream entirely (``-an``).
     # ``volume=0`` alone is unreliable with ``-filter_complex`` (masks),
@@ -402,39 +532,7 @@ def export_clip(
 
     # Accurate trim: decode from start, then cut. Slightly slower, avoids
     # keyframe snap that leaves extra frames at the end of a piece.
-    video_tail = [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-fps_mode",
-        "cfr",
-    ]
-    audio_tail = (
-        ["-an"]
-        if drop_audio
-        else [
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ac",
-            "2",
-            "-ar",
-            "44100",
-        ]
-    )
-    encode_tail = [
-        *video_tail,
-        *audio_tail,
-        "-movflags",
-        "+faststart",
-        str(dest_path),
-    ]
+    encode_tail = _encode_tail(dest_path, drop_audio=drop_audio)
 
     if not image_masks:
         cmd = [
@@ -601,6 +699,7 @@ def _join_parts_with_transitions(parts: list[Path], clips: list[TimelineClip], d
             acc = acc + durs[i]
         v_cur, a_cur = v_out, a_out
 
+    dest_path = Path(dest)
     cmd.extend(
         [
             "-filter_complex",
@@ -609,27 +708,7 @@ def _join_parts_with_transitions(parts: list[Path], clips: list[TimelineClip], d
             f"[{v_cur}]",
             "-map",
             f"[{a_cur}]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-fps_mode",
-            "cfr",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ac",
-            "2",
-            "-ar",
-            "44100",
-            "-movflags",
-            "+faststart",
-            str(dest),
+            *_encode_tail(dest_path, drop_audio=False),
         ]
     )
     _run(cmd)
@@ -682,12 +761,14 @@ def export_clip_group(
     if not clips:
         raise RuntimeError("Немає кліпів для експорту")
     if len(clips) == 1:
+        size = _timeline_target_size(clips, canvas_aspect)
         export_clip(
             clips[0],
             dest,
             force_reencode=True,
             normalize_cfr=True,
             canvas_aspect=canvas_aspect,
+            canvas_size=size,
         )
     else:
         export_timeline(clips, dest, canvas_aspect=canvas_aspect)
@@ -702,18 +783,21 @@ def export_timeline(
         # Single clip can still use stream-copy when unmodified.
         export_clip(clips[0], dest, canvas_aspect=canvas_aspect)
         return
+    target_size = _timeline_target_size(clips, canvas_aspect)
     with tempfile.TemporaryDirectory(prefix="quest_montager_") as tmp:
         parts: list[Path] = []
         for i, clip in enumerate(clips):
             part = Path(tmp) / f"part_{i:03d}.mp4"
             # Always re-encode parts for multi-clip export so each segment has
-            # clean monotonic CFR timestamps before concat.
+            # clean monotonic CFR timestamps and the *same* frame size before
+            # concat (crop/layout otherwise yields 718 vs 720 and drops clip 2).
             export_clip(
                 clip,
                 str(part),
                 force_reencode=True,
                 normalize_cfr=True,
                 canvas_aspect=canvas_aspect,
+                canvas_size=target_size,
             )
             parts.append(part)
 
@@ -739,6 +823,7 @@ def export_timeline(
         exe = ffmpeg_exe()
         # Re-encode the final join too — copy-concat can still glitch when
         # part durations/audio packets don't land on identical boundaries.
+        dest_path = Path(dest)
         cmd = [
             exe,
             "-y",
@@ -752,26 +837,6 @@ def export_timeline(
             "setpts=PTS-STARTPTS,fps=30",
             "-af",
             "asetpts=PTS-STARTPTS",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-fps_mode",
-            "cfr",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ac",
-            "2",
-            "-ar",
-            "44100",
-            "-movflags",
-            "+faststart",
-            str(dest),
+            *_encode_tail(dest_path, drop_audio=False),
         ]
         _run(cmd)

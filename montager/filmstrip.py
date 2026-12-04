@@ -22,10 +22,11 @@ FRAME_COUNT_MID = 15      # width ≤ 2200
 FRAME_COUNT_WIDE = 20     # width > 2200
 WIDTH_MID_PX = 1400
 WIDTH_WIDE_PX = 2200
-# Every clip keeps at least first / middle / last.
+# Every longer clip keeps at least first / middle / last.
 MIN_FRAMES_PER_CLIP = 3
-# Clips up to this length stay at the 3-frame minimum (no extra budget).
+# Clips up to this length always get this many thumbs (evenly spaced).
 SHORT_CLIP_MS = 10_000
+SHORT_CLIP_FRAMES = 5
 # After main-window resize, wait before starting new ffmpeg seeks.
 RESIZE_RENDER_DELAY_MS = 1000
 # First N filmstrip slots: reuse cache if within ±this many *video* frames.
@@ -60,29 +61,36 @@ def allocate_clip_frame_counts(
     *,
     min_per_clip: int = MIN_FRAMES_PER_CLIP,
     short_ms: int = SHORT_CLIP_MS,
+    short_frames: int = SHORT_CLIP_FRAMES,
 ) -> list[int]:
     """Split a global frame budget across clips.
 
-    Each clip gets at least ``min_per_clip`` (first / middle / last).
-    Short clips (≤ ``short_ms``) stay at that minimum; leftover budget goes to
-    longer clips by duration. If many clips force ``n * min > budget``, the
-    minimum still wins (budget is a soft target).
+    Short clips (≤ ``short_ms``) get ``short_frames`` thumbs (default 5).
+    Longer clips start at ``min_per_clip`` (first / middle / last); leftover
+    budget goes to them by duration. Per-clip floors always win over the
+    soft global ``budget``.
     """
     n = len(durations_ms)
     if n <= 0:
         return []
     min_per = max(1, int(min_per_clip))
-    counts = [min_per] * n
-    used = min_per * n
+    short_n = max(min_per, int(short_frames))
+    short_limit = int(short_ms)
+    counts: list[int] = []
+    for d in durations_ms:
+        if max(0, int(d)) <= short_limit:
+            counts.append(short_n)
+        else:
+            counts.append(min_per)
+    used = sum(counts)
     remaining = max(0, int(budget) - used)
     if remaining <= 0:
         return counts
 
     long_idxs = [
-        i for i, d in enumerate(durations_ms) if max(0, int(d)) > int(short_ms)
+        i for i, d in enumerate(durations_ms) if max(0, int(d)) > short_limit
     ]
     if not long_idxs:
-        # All short — keep the 3-frame minimum; do not inflate tiny clips.
         return counts
 
     weights = [max(1, int(durations_ms[i])) for i in long_idxs]

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
@@ -79,8 +80,27 @@ def is_heavy_source(path: str, codecs: dict[str, str] | None = None) -> bool:
     return dur >= HEAVY_DURATION_MS
 
 
+def qt_ffmpeg_backend_enabled() -> bool:
+    """True when Qt Multimedia should use the FFmpeg plugin (VP9/WebM/…)."""
+    backend = (os.environ.get("QT_MEDIA_BACKEND") or "ffmpeg").strip().lower()
+    return backend in {"", "ffmpeg"}
+
+
+def ensure_qt_ffmpeg_backend() -> None:
+    """Force Qt's FFmpeg media backend before QApplication is created."""
+    # Windows native WMF cannot play VP9/YouTube downloads; FFmpeg can.
+    os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
+
+
 def needs_preview_proxy(path: str, codecs: dict[str, str] | None = None) -> bool:
-    """Proxy required because Qt/WMF likely cannot play the original."""
+    """True only when the active Qt backend likely cannot play the original.
+
+    With QT_MEDIA_BACKEND=ffmpeg (default for Montager), VP9/WebM play
+    directly — no mandatory re-encode. Proxy remains an optional fallback
+    on player error / extreme scrub cases.
+    """
+    if qt_ffmpeg_backend_enabled():
+        return False
     ext = Path(path).suffix.lower()
     info = codecs if codecs is not None else probe_codecs(path)
     video = (info.get("video") or "").lower()
@@ -91,9 +111,10 @@ def needs_preview_proxy(path: str, codecs: dict[str, str] | None = None) -> bool
 
 
 def wants_scrub_proxy(path: str, codecs: dict[str, str] | None = None) -> bool:
-    """Build a light edit proxy (like CapCut) for smooth timeline work."""
+    """Optional light scrub proxy for huge files (never blocks first Play)."""
     info = codecs if codecs is not None else probe_codecs(path)
-    if needs_preview_proxy(path, info):
+    # With FFmpeg backend we do not require a proxy for exotic codecs.
+    if not qt_ffmpeg_backend_enabled() and needs_preview_proxy(path, info):
         return True
     return is_heavy_source(path, info)
 
@@ -105,24 +126,39 @@ def proxy_cache_dir() -> Path:
     return path
 
 
-def proxy_path_for(source: str) -> Path:
+# First playable chunk so VP9/YouTube is not stuck waiting for a full re-encode.
+HEAD_PROXY_SEC = 45
+
+
+def _source_key(source: str) -> str:
     src = Path(source).resolve()
     try:
         st = src.stat()
-        key = f"{src}|{st.st_mtime_ns}|{st.st_size}"
+        return f"{src}|{st.st_mtime_ns}|{st.st_size}"
     except OSError:
-        key = str(src)
-    # v3 = fast scrub proxy (≈480p, ultrafast / hardware encoder)
-    digest = sha1(f"v3|{key}".encode("utf-8", "replace")).hexdigest()[:20]
+        return str(src)
+
+
+def proxy_path_for(source: str) -> Path:
+    # v5 = faster scrub (≈480p/12fps, hwaccel, Windows MF preferred)
+    digest = sha1(f"v5|{_source_key(source)}".encode("utf-8", "replace")).hexdigest()[:20]
     return proxy_cache_dir() / f"{digest}.mp4"
 
 
+def proxy_head_path_for(source: str) -> Path:
+    digest = sha1(
+        f"v5head{HEAD_PROXY_SEC}|{_source_key(source)}".encode("utf-8", "replace")
+    ).hexdigest()[:20]
+    return proxy_cache_dir() / f"{digest}_head.mp4"
+
+
 def _encoder_candidates() -> list[list[str]]:
-    """Prefer hardware encoders so 1–2 GB files finish in the background quickly."""
+    """Prefer encoders that work quickly on typical Windows laptops."""
+    # Media Foundation first: usually present; NVENC often fails without CUDA session.
     return [
-        ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "28", "-bf", "0"],
-        ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "28", "-bf", "0"],
-        ["-c:v", "h264_mf", "-rate_control", "quality", "-quality", "70"],
+        ["-c:v", "h264_mf", "-rate_control", "quality", "-quality", "50"],
+        ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "32", "-bf", "0"],
+        ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "32", "-bf", "0"],
         [
             "-c:v",
             "libx264",
@@ -131,9 +167,9 @@ def _encoder_candidates() -> list[list[str]]:
             "-tune",
             "fastdecode",
             "-crf",
-            "28",
+            "30",
             "-threads",
-            "4",
+            "2",
             "-bf",
             "0",
         ],
@@ -182,74 +218,114 @@ def _pick_encoder_args() -> list[str]:
         "-tune",
         "fastdecode",
         "-crf",
-        "28",
+        "30",
         "-threads",
-        "4",
+        "2",
         "-bf",
         "0",
     ]
     return _encoder_cache
 
 
-def ensure_preview_proxy(source: str, *, force: bool = False) -> str:
-    """
-    Build a light H.264 scrub proxy for the editor.
-    Export always uses the original. May take a while — run in a worker thread.
-    """
-    source = str(Path(source).resolve())
-    if not Path(source).is_file():
-        return source
-    dest = proxy_path_for(source)
-    if dest.is_file() and dest.stat().st_size > 1024 and not force:
-        return str(dest)
+def _parse_progress_time_ms(line: str) -> int | None:
+    line = line.strip()
+    if line.startswith("out_time_ms="):
+        try:
+            # ffmpeg reports microseconds in out_time_ms despite the name.
+            return max(0, int(line.split("=", 1)[1]) // 1000)
+        except ValueError:
+            return None
+    if line.startswith("out_time="):
+        val = line.split("=", 1)[1].strip()
+        if val == "N/A":
+            return None
+        m = re.match(r"(\d+):(\d+):(\d+(?:\.\d+)?)", val)
+        if not m:
+            return None
+        h, mi, s = m.groups()
+        return int((int(h) * 3600 + int(mi) * 60 + float(s)) * 1000)
+    return None
 
+
+def _run_proxy_encode(
+    cmd: list[str],
+    *,
+    duration_ms: int,
+    progress_cb: Callable[[int], None] | None,
+) -> tuple[int, str]:
+    kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        kwargs["startupinfo"] = startup
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(cmd, **kwargs)
+    err_chunks: list[str] = []
+    last_pct = -1
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        t_ms = _parse_progress_time_ms(line)
+        if t_ms is None or progress_cb is None or duration_ms <= 0:
+            continue
+        pct = max(0, min(99, int(t_ms * 100 / duration_ms)))
+        if pct != last_pct:
+            last_pct = pct
+            progress_cb(pct)
+    stderr_text = proc.stderr.read() or ""
+    err_chunks.append(stderr_text)
+    code = proc.wait()
+    if progress_cb is not None and code == 0:
+        progress_cb(100)
+    return code, "".join(err_chunks)
+
+
+def _unlink_incomplete(path: Path) -> None:
+    try:
+        if path.is_file() and path.stat().st_size <= 1024:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _build_proxy_cmd(
+    source: str,
+    dest: Path,
+    *,
+    enc: list[str],
+    vf: str,
+    take_sec: float | None,
+    with_audio: bool,
+) -> list[str]:
     exe = ffmpeg_exe()
-    enc = _pick_encoder_args()
-    # ~480p is enough for timeline preview and seeks much faster than 1080p/4K originals.
-    vf = "scale=854:-2:force_original_aspect_ratio=decrease,fps=30"
     cmd = [
         exe,
         "-y",
         "-hide_banner",
-        "-i",
-        source,
-        "-map",
-        "0:v:0?",
-        "-map",
-        "0:a:0?",
-        "-vf",
-        vf,
-        *enc,
-        "-pix_fmt",
-        "yuv420p",
-        "-g",
-        "15",
-        "-keyint_min",
-        "15",
-        "-sc_threshold",
-        "0",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "96k",
-        "-ac",
-        "2",
-        "-ar",
-        "44100",
-        "-movflags",
-        "+faststart",
-        str(dest),
+        "-loglevel",
+        "error",
+        "-hwaccel",
+        "auto",
     ]
-    code, text = _run_capture(cmd)
-    if code != 0 or not dest.is_file() or dest.stat().st_size < 64:
-        # Video-only fallback (odd audio tracks / broken AAC).
-        cmd_v = [
-            exe,
-            "-y",
-            "-hide_banner",
-            "-i",
-            source,
-            "-an",
+    if take_sec is not None and take_sec > 0:
+        # -t before -i limits demux/decode work (much faster head proxy for VP9).
+        cmd.extend(["-t", f"{take_sec:.3f}"])
+    cmd.extend(["-i", source])
+    if with_audio:
+        cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?"])
+    else:
+        cmd.append("-an")
+    cmd.extend(
+        [
             "-vf",
             vf,
             *enc,
@@ -257,14 +333,126 @@ def ensure_preview_proxy(source: str, *, force: bool = False) -> str:
             "yuv420p",
             "-g",
             "15",
-            "-movflags",
-            "+faststart",
-            str(dest),
+            "-keyint_min",
+            "15",
+            "-sc_threshold",
+            "0",
         ]
-        code2, text2 = _run_capture(cmd_v)
-        if code2 != 0 or not dest.is_file():
-            raise RuntimeError((text or text2)[-2000:] or "Не вдалося створити прев’ю-проксі")
+    )
+    if with_audio:
+        cmd.extend(
+            ["-c:a", "aac", "-b:a", "96k", "-ac", "2", "-ar", "44100"]
+        )
+    cmd.extend(
+        ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(dest)]
+    )
+    return cmd
+
+
+def _encode_proxy_file(
+    source: str,
+    dest: Path,
+    *,
+    duration_ms: int,
+    take_sec: float | None = None,
+    progress_cb: Callable[[int], None] | None = None,
+) -> str:
+    _unlink_incomplete(dest)
+    enc = _pick_encoder_args()
+    vf = "scale=480:-2:force_original_aspect_ratio=decrease,fps=12"
+    enc_dur = duration_ms
+    if take_sec is not None and take_sec > 0:
+        enc_dur = min(duration_ms, int(take_sec * 1000)) if duration_ms > 0 else int(
+            take_sec * 1000
+        )
+    cmd = _build_proxy_cmd(
+        source, dest, enc=enc, vf=vf, take_sec=take_sec, with_audio=True
+    )
+    code, text = _run_proxy_encode(cmd, duration_ms=enc_dur, progress_cb=progress_cb)
+    if code == 0 and dest.is_file() and dest.stat().st_size >= 64:
+        return str(dest)
+    try:
+        dest.unlink(missing_ok=True)
+    except OSError:
+        pass
+    cmd_v = _build_proxy_cmd(
+        source, dest, enc=enc, vf=vf, take_sec=take_sec, with_audio=False
+    )
+    code2, text2 = _run_proxy_encode(
+        cmd_v, duration_ms=enc_dur, progress_cb=progress_cb
+    )
+    if code2 != 0 or not dest.is_file() or dest.stat().st_size < 64:
+        raise RuntimeError((text or text2)[-2000:] or "Не вдалося створити прев’ю-проксі")
     return str(dest)
+
+
+def ensure_preview_proxy(
+    source: str,
+    *,
+    force: bool = False,
+    progress_cb: Callable[[int], None] | None = None,
+    early_cb: Callable[[str], None] | None = None,
+) -> str:
+    """
+    Build a light H.264 scrub proxy for the editor.
+
+    For long / exotic codecs (VP9…): first emit a short head proxy via
+    ``early_cb`` so Play can start in seconds, then finish the full proxy.
+    Export always uses the original.
+    """
+    source = str(Path(source).resolve())
+    if not Path(source).is_file():
+        return source
+    dest = proxy_path_for(source)
+    if dest.is_file() and dest.stat().st_size > 1024 and not force:
+        if progress_cb is not None:
+            progress_cb(100)
+        return str(dest)
+
+    info = probe_codecs(source)
+    try:
+        duration_ms = int(info.get("duration_ms") or 0)
+    except ValueError:
+        duration_ms = 0
+
+    head_dest = proxy_head_path_for(source)
+    need_head = duration_ms <= 0 or duration_ms > (HEAD_PROXY_SEC + 5) * 1000
+    if need_head:
+        if (
+            not force
+            and head_dest.is_file()
+            and head_dest.stat().st_size > 1024
+        ):
+            if early_cb is not None:
+                early_cb(str(head_dest))
+        else:
+
+            def _head_prog(pct: int) -> None:
+                if progress_cb is not None:
+                    # Reserve 0–25% of the bar for the quick head encode.
+                    progress_cb(max(0, min(25, int(pct * 0.25))))
+
+            path_head = _encode_proxy_file(
+                source,
+                head_dest,
+                duration_ms=duration_ms,
+                take_sec=float(HEAD_PROXY_SEC),
+                progress_cb=_head_prog,
+            )
+            if early_cb is not None:
+                early_cb(path_head)
+
+    def _full_prog(pct: int) -> None:
+        if progress_cb is not None:
+            progress_cb(25 + max(0, min(75, int(pct * 0.75))))
+
+    return _encode_proxy_file(
+        source,
+        dest,
+        duration_ms=duration_ms,
+        take_sec=None,
+        progress_cb=_full_prog if need_head else progress_cb,
+    )
 
 
 class _ProxyTask(QRunnable):
@@ -277,7 +465,18 @@ class _ProxyTask(QRunnable):
 
     def run(self) -> None:
         try:
-            path = ensure_preview_proxy(self.source, force=self.force)
+            def _prog(pct: int) -> None:
+                self.store.progress.emit(self.source, int(pct))
+
+            def _early(path: str) -> None:
+                self.store.ready.emit(self.source, path)
+
+            path = ensure_preview_proxy(
+                self.source,
+                force=self.force,
+                progress_cb=_prog,
+                early_cb=_early,
+            )
             self.store.finished.emit(self.source, path)
         except Exception as exc:  # noqa: BLE001 — surface to UI
             self.store.failed.emit(self.source, str(exc))
@@ -286,8 +485,10 @@ class _ProxyTask(QRunnable):
 class ProxyStore(QObject):
     """Background scrub-proxy builder (CapCut-style). Never blocks the UI thread."""
 
-    finished = Signal(str, str)  # source, preview_path
+    ready = Signal(str, str)  # source, playable preview (may be short head)
+    finished = Signal(str, str)  # source, full preview_path
     failed = Signal(str, str)  # source, error
+    progress = Signal(str, int)  # source, percent 0..100
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -309,6 +510,10 @@ class ProxyStore(QObject):
         if not force and dest.is_file() and dest.stat().st_size > 1024:
             self.finished.emit(source, str(dest))
             return
+        head = proxy_head_path_for(source)
+        if not force and head.is_file() and head.stat().st_size > 1024:
+            # Can play immediately while full proxy still builds.
+            self.ready.emit(source, str(head))
         self._pending.add(source)
         self._pool.start(_ProxyTask(self, source, force=force))
 

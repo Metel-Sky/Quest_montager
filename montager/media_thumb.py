@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QObject, QRect, Qt, QRunnable, QThreadPool, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 
 from montager.export_ffmpeg import ffmpeg_exe
@@ -178,3 +178,64 @@ def media_bin_icon(
         blank.fill(QColor("#333"))
         return filmstrip_pixmap(blank)
     return filmstrip_pixmap(frame)
+
+
+def placeholder_bin_icon() -> QPixmap:
+    blank = QPixmap(THUMB_W, THUMB_H)
+    blank.fill(QColor("#333"))
+    return filmstrip_pixmap(blank)
+
+
+class _IconTask(QRunnable):
+    def __init__(
+        self,
+        store: "MediaIconStore",
+        source: str,
+        decode_path: str | None,
+        cover_ms: int,
+    ) -> None:
+        super().__init__()
+        self.store = store
+        self.source = source
+        self.decode_path = decode_path
+        self.cover_ms = cover_ms
+        self.setAutoDelete(True)
+
+    def run(self) -> None:
+        try:
+            pm = media_bin_icon(
+                self.source,
+                self.decode_path,
+                cover_ms=self.cover_ms,
+            )
+        except Exception:
+            pm = placeholder_bin_icon()
+        self.store.ready.emit(self.source, int(self.cover_ms), pm)
+
+
+class MediaIconStore(QObject):
+    """Background media-bin posters so import never blocks the UI on ffmpeg."""
+
+    ready = Signal(str, int, object)  # source, cover_ms, QPixmap
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._pending: set[tuple[str, int]] = set()
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(2)
+
+    def request(
+        self,
+        source: str,
+        decode_path: str | None = None,
+        *,
+        cover_ms: int = 150,
+    ) -> None:
+        key = (str(source), int(cover_ms))
+        if key in self._pending:
+            return
+        self._pending.add(key)
+        self._pool.start(_IconTask(self, source, decode_path, int(cover_ms)))
+
+    def mark_done(self, source: str, cover_ms: int) -> None:
+        self._pending.discard((str(source), int(cover_ms)))

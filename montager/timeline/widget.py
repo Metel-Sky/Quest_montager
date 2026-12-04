@@ -124,6 +124,10 @@ class TimelineWidget(QWidget):
         self._pending_mask_id = ""
         self._mask_drop_target = ""
         self._mask_copy = False
+        # Rubber-band multi-select: starts only from the bottom (audio) zone.
+        self._marquee = False
+        self._marquee_origin = QPoint()
+        self._marquee_current = QPoint()
 
         self.btn_cover = QToolButton(self)
         self.btn_cover.setObjectName("coverBtn")
@@ -172,6 +176,26 @@ class TimelineWidget(QWidget):
     def _in_video_lane(self, y: int) -> bool:
         top = self._lane_top()
         return top <= y < top + TRACK_H
+
+    def _in_bottom_select_zone(self, y: int) -> bool:
+        """Audio lane + empty space under the stack — marquee selection starts here."""
+        return y >= self._audio_top()
+
+    def _near_volume_line(self, x: int, y: int) -> str:
+        """Clip id if the cursor is on that clip's green volume line (for vertical drag)."""
+        if not self._in_audio_lane(y):
+            return ""
+        hit = self._clip_id_at_x(x)
+        if not hit:
+            return ""
+        clip = self.project.clip_by_id(hit)
+        if clip is None:
+            return ""
+        vol = 0 if clip.muted else max(0, min(200, clip.volume_pct))
+        line_y = self._volume_to_y(self._audio_top(), vol)
+        if abs(y - line_y) <= 6:
+            return hit
+        return ""
 
     def _volume_line_y_range(self, top: int) -> tuple[int, int]:
         """Pixel Y for 200% (near top) and 0% (raised — not under the border)."""
@@ -956,6 +980,16 @@ class TimelineWidget(QWidget):
                         painter.drawLine(mx, 10, mx, RULER_H - 2)
             t += step
 
+        # Rubber-band multi-select (started from the bottom / audio zone only).
+        if self._marquee:
+            rect = self._marquee_rect()
+            if rect.width() >= 2 or rect.height() >= 2:
+                fill = QColor(9, 71, 113, 55)
+                painter.fillRect(rect, fill)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#40E0D0"), 1, Qt.PenStyle.DashLine))
+                painter.drawRect(rect.adjusted(0, 0, -1, -1))
+
         # Drop marker while reordering clips
         if self._drag_clips and self._drop_index >= 0:
             acc_ms = 0
@@ -1107,21 +1141,30 @@ class TimelineWidget(QWidget):
             self.update()
             return
 
-        # Audio lane: vertical drag adjusts clip volume (CapCut-style)
-        if self._in_audio_lane(y):
-            hit = self._clip_id_at_x(x)
-            if not hit:
-                return
-            self.clip_clicked.emit(hit, ctrl)
-            if ctrl:
+        # Bottom zone (audio + below): marquee multi-select.
+        # Green volume line still adjusts level with a short vertical grab.
+        if self._in_bottom_select_zone(y):
+            vol_hit = self._near_volume_line(x, y)
+            if vol_hit:
+                self.clip_clicked.emit(vol_hit, ctrl)
+                if ctrl:
+                    self.update()
+                    return
+                self._drag_volume = True
+                self._volume_clip_id = vol_hit
+                self.setCursor(Qt.CursorShape.SizeVerCursor)
+                self.volume_edit_started.emit(vol_hit)
+                pct = self._volume_from_y(y)
+                self.volume_dragged.emit(vol_hit, pct)
                 self.update()
                 return
-            self._drag_volume = True
-            self._volume_clip_id = hit
-            self.setCursor(Qt.CursorShape.SizeVerCursor)
-            self.volume_edit_started.emit(hit)
-            pct = self._volume_from_y(y)
-            self.volume_dragged.emit(hit, pct)
+            self._marquee = True
+            self._marquee_origin = QPoint(x, y)
+            self._marquee_current = QPoint(x, y)
+            if not ctrl:
+                self.project.set_selection([])
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.grabMouse()
             self.update()
             return
 
@@ -1148,10 +1191,37 @@ class TimelineWidget(QWidget):
         # Handled in mousePressEvent (RightButton) for precise clip hit-test.
         event.accept()
 
+    def _marquee_rect(self) -> QRect:
+        return QRect(self._marquee_origin, self._marquee_current).normalized()
+
+    def _clips_in_marquee(self) -> list[str]:
+        """Clip ids whose timeline span intersects the marquee horizontally."""
+        rect = self._marquee_rect()
+        if rect.width() < 2 and rect.height() < 2:
+            return []
+        x0 = max(GUTTER_W, rect.left())
+        x1 = max(x0 + 1, rect.right())
+        ms0 = max(0, self.x_to_ms(x0))
+        ms1 = max(ms0, self.x_to_ms(x1))
+        out: list[str] = []
+        acc = 0
+        for clip in self.project.clips:
+            dur = max(1, clip.duration_ms())
+            end = acc + dur
+            if end > ms0 and acc < ms1:
+                out.append(clip.id)
+            acc = end
+        return out
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         x = int(event.position().x())
         y = int(event.position().y())
         ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        if self._marquee:
+            self._marquee_current = QPoint(max(GUTTER_W, x), y)
+            self.project.set_selection(self._clips_in_marquee())
+            self.update()
+            return
         if self._drag_transition:
             self._transition_hover_join = self._join_index_at_x(x)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -1196,14 +1266,34 @@ class TimelineWidget(QWidget):
             self.setCursor(Qt.CursorShape.OpenHandCursor)
         elif self._near_playhead(x) or y < RULER_H:
             self.setCursor(Qt.CursorShape.SizeHorCursor)
-        elif self._in_audio_lane(y) and self._clip_id_at_x(x):
+        elif self._near_volume_line(x, y):
             self.setCursor(Qt.CursorShape.SizeVerCursor)
+        elif self._in_bottom_select_zone(y):
+            self.setCursor(Qt.CursorShape.ArrowCursor)
         elif self._clip_id_at_x(x):
             self.setCursor(Qt.CursorShape.OpenHandCursor)
         else:
             self.unsetCursor()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._marquee:
+            self._marquee_current = QPoint(
+                max(GUTTER_W, int(event.position().x())),
+                int(event.position().y()),
+            )
+            ids = self._clips_in_marquee()
+            # Tiny click in empty bottom: clear; click on a clip: select that one.
+            if not ids and abs(self._marquee_current.x() - self._marquee_origin.x()) < 4:
+                hit = self._clip_id_at_x(self._marquee_origin.x())
+                if hit:
+                    ids = [hit]
+            self.project.set_selection(ids)
+            self._marquee = False
+            if self.mouseGrabber() is self:
+                self.releaseMouse()
+            self.unsetCursor()
+            self.update()
+            return
         if self._drag_transition:
             x = int(event.position().x())
             target = self._join_index_at_x(x)
@@ -1274,6 +1364,7 @@ class TimelineWidget(QWidget):
             and not self._drag_volume
             and not self._drag_clips
             and not self._drag_mask
+            and not self._marquee
         ):
             self.unsetCursor()
         super().leaveEvent(event)

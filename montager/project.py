@@ -161,6 +161,13 @@ class Project(QObject):
         if ordered:
             self.selected_transition_id = ""
 
+    def set_selection(self, ids: list[str], *, primary: str | None = None) -> None:
+        """Replace the multi-selection with ``ids`` (timeline order preserved)."""
+        self._apply_selection(list(ids), primary=primary)
+        if self.selected_ids:
+            self.selected_transition_id = ""
+        self.selection_changed.emit(self.selected_clip_id)
+
     def select_clip(self, clip_id: str, additive: bool = False) -> None:
         """Select a clip. With additive=True (Ctrl), toggle it in the multi-selection."""
         if not clip_id:

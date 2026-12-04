@@ -3,7 +3,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 set "ROOT=%cd%"
-set "SRC_RUNTIME=C:\Users\djkif\Desktop\quest_builder\build\windows\QuestBuilder\runtime"
+set "SRC_RUNTIME=C:\projects\quest_builder\build\windows\QuestBuilder\runtime"
 set "PORTABLE=%ROOT%\Portable"
 set "PY=%PORTABLE%\runtime\python.exe"
 
