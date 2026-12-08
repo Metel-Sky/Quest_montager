@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, Signal
 
 from montager.models import (
     CANVAS_ASPECT_PRESETS,
+    EFFECT_PHOTO_FLASH,
     FRAME_AREA,
     FRAME_CROP,
     FRAME_MODE_AREA,
@@ -21,6 +22,7 @@ from montager.models import (
     is_framing_kind,
     is_image_mask_kind,
     is_mask_kind,
+    is_photo_flash_kind,
 )
 
 
@@ -759,6 +761,63 @@ class Project(QObject):
         self.changed.emit()
         self.mask_changed.emit(clip.id)
         return fx.id
+
+    def add_photo_flash_effect(self) -> str | None:
+        """Add another photo-flash marker on the selected (or playhead) clip."""
+        clip = self.selected_clip()
+        local_ms = 0
+        if clip is None:
+            clip, _, local_ms = self.clip_at_playhead()
+        else:
+            # Prefer playhead position inside this clip when adding.
+            cur, _, local = self.clip_at_playhead()
+            if cur is not None and cur.id == clip.id:
+                local_ms = local
+        if clip is None:
+            return None
+        self.select_clip(clip.id)
+        dur = max(0, clip.duration_ms())
+        at_ms = max(0, min(int(local_ms), max(0, dur - 1)))
+        # Nudge if another flash already sits on the same millisecond.
+        taken = {
+            int(getattr(fx, "at_ms", 0) or 0)
+            for fx in clip.effects
+            if is_photo_flash_kind(fx.kind)
+        }
+        if at_ms in taken and dur > 1:
+            for delta in range(1, min(dur, 40)):
+                for candidate in (at_ms + delta, at_ms - delta):
+                    if 0 <= candidate < dur and candidate not in taken:
+                        at_ms = candidate
+                        break
+                else:
+                    continue
+                break
+        self.checkpoint()
+        fx = ClipEffect(kind=EFFECT_PHOTO_FLASH, enabled=True, at_ms=at_ms)
+        clip.effects.append(fx)
+        self.changed.emit()
+        self.mask_changed.emit(clip.id)
+        return fx.id
+
+    def set_photo_flash_at_ms(
+        self, clip_id: str, effect_id: str, at_ms: int, *, checkpoint: bool = False
+    ) -> None:
+        clip = self.clip_by_id(clip_id)
+        if clip is None:
+            return
+        fx = clip.effect_by_id(effect_id)
+        if fx is None or not is_photo_flash_kind(fx.kind):
+            return
+        dur = max(0, clip.duration_ms())
+        next_at = max(0, min(int(at_ms), max(0, dur - 1)))
+        if int(getattr(fx, "at_ms", 0) or 0) == next_at:
+            return
+        if checkpoint:
+            self.checkpoint()
+        fx.at_ms = next_at
+        self.changed.emit()
+        self.mask_changed.emit(clip.id)
 
     def add_image_mask_effect(
         self,

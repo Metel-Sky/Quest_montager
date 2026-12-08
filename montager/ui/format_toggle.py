@@ -33,7 +33,10 @@ class FormatToggleSwitch(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Toggle switch: MP4 ↔ WebM")
+        self.setToolTip(
+            "WebM — менший файл для гри.\n"
+            "MP4 — теж ок (старі квести й звичний формат)."
+        )
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setFixedSize(_TOGGLE_W, _TOGGLE_H)
         self._checked = False  # False=MP4, True=WebM

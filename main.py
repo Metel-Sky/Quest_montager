@@ -1,11 +1,46 @@
 from __future__ import annotations
 
+import faulthandler
+import os
 import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _install_crash_log() -> None:
+    """Write Python + faulthandler dumps under %LOCALAPPDATA%/MontagerQuest."""
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(Path.home())
+    folder = Path(base) / "MontagerQuest"
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path = folder / "crash.log"
+    try:
+        # Keep the handle open for the process lifetime (faulthandler needs it).
+        crash_fp = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        faulthandler.enable(file=crash_fp, all_threads=True)
+    except OSError:
+        crash_fp = None
+        faulthandler.enable(all_threads=True)
+
+    def _excepthook(exc_type, exc, tb) -> None:
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            if crash_fp is not None:
+                crash_fp.write(text + "\n")
+                crash_fp.flush()
+            else:
+                log_path.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _excepthook
+
+
+_install_crash_log()
 
 # Must run before QApplication: play VP9/WebM via Qt FFmpeg, not Windows WMF.
 from montager.media_proxy import ensure_qt_ffmpeg_backend

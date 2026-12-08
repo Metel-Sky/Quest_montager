@@ -369,35 +369,18 @@ QWidget#speedRow {{
 QLabel#speedLabel {{
   background: transparent;
   color: #cccccc;
+  font: 12px "Segoe UI";
 }}
-QSpinBox#speedSpin {{
+QLabel#speedValue {{
   background: transparent;
-  border: none;
+  color: #ffffff;
   font: 700 13px "Segoe UI";
-  color: #ffffff;
-  padding: 0px;
-  min-height: 26px;
-  selection-background-color: transparent;
-  selection-color: #ffffff;
+  min-width: 48px;
+  padding-right: 2px;
 }}
-QToolButton#spinChevron {{
-  background: #3a3b42;
-  color: #ffffff;
-  border: none;
-  border-radius: 4px;
-  font: 10px "Segoe UI";
-  padding: 0px;
-}}
-QToolButton#spinChevron:hover {{
-  background: #45464e;
-  color: #ffffff;
-}}
-QToolButton#spinChevron:pressed {{
-  background: #50515a;
-}}
-QToolButton#spinChevron:disabled {{
-  background: #2a2b30;
-  color: #666666;
+QSlider#speedSlider {{
+  margin: 2px 0 0 0;
+  min-height: 18px;
 }}
 QComboBox {{
   background: #232428;

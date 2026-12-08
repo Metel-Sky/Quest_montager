@@ -33,7 +33,6 @@ from PySide6.QtGui import (
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (
-    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -60,7 +59,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
-    QSpinBox,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -321,6 +319,7 @@ from montager.media_thumb import (
 )
 from montager.models import (
     CANVAS_ASPECT_PRESETS,
+    EFFECT_PHOTO_FLASH,
     FRAME_AREA,
     FRAME_CROP,
     FRAME_MODE_AREA,
@@ -333,13 +332,23 @@ from montager.models import (
     is_image_mask_kind,
     is_mask_image_path,
     is_mask_kind,
+    is_photo_flash_kind,
 )
 from montager.project import Project
 from montager.timeline.widget import TimelineWidget
 from montager.ui import icons as tool_icons
+from montager.session import (
+    apply_dict_to_project,
+    load_session,
+    project_to_dict,
+    save_session,
+)
+from montager.subtitle_remove import SubtitleCleaner
 from montager.ui.crop_overlay import CropOverlay
 from montager.ui.format_toggle import FormatToggleSwitch
 from montager.ui.mask_overlay import MaskOverlay, OverlayMask, natural_image_norm
+from montager.ui.photo_flash_overlay import PhotoFlashItem
+from montager.ui.subtitle_overlay import SubtitleOverlay
 from montager.ui.style import PANEL_BG, build_app_style
 from montager.waveform import WaveformStore
 
@@ -411,6 +420,15 @@ class MainWindow(QMainWindow):
         self._syncing_from_player = False
         self._was_playing_before_scrub = False
         self._pending_player_seek_ms: int | None = None
+        self._force_player_seek = False
+        # Gate QMediaPlayer.setPosition — rapid seeks can hard-crash Qt FFmpeg/WMF.
+        self._seek_busy = False
+        self._want_seek_player: QMediaPlayer | None = None
+        self._want_seek_source_ms: int | None = None
+        self._finishing_playback = False
+        # After EndOfMedia: queue seek/play until LoadedMedia (setPosition on EOF Aborts).
+        self._eof_revive_seek_ms: int | None = None
+        self._eof_revive_play = False
         self._last_av_clip_id = ""
         self._last_play_path = ""
         self._last_sources_sig: tuple = ()
@@ -418,13 +436,17 @@ class MainWindow(QMainWindow):
 
         self._scrub_seek_timer = QTimer(self)
         self._scrub_seek_timer.setSingleShot(True)
-        self._scrub_seek_timer.setInterval(90)  # fewer decoder seeks while dragging
+        self._scrub_seek_timer.setInterval(250)
         self._scrub_seek_timer.timeout.connect(self._flush_player_seek)
         self._scrub_ui_timer = QTimer(self)
         self._scrub_ui_timer.setSingleShot(True)
-        self._scrub_ui_timer.setInterval(16)  # ~60fps timeline/playhead refresh
+        self._scrub_ui_timer.setInterval(250)  # playhead/scrubber render every 250 ms
         self._scrub_ui_timer.timeout.connect(self._flush_scrub_ui)
         self._scrub_ui_dirty = False
+        self._seek_busy_timer = QTimer(self)
+        self._seek_busy_timer.setSingleShot(True)
+        self._seek_busy_timer.setInterval(80)
+        self._seek_busy_timer.timeout.connect(self._on_seek_slot_free)
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -448,6 +470,10 @@ class MainWindow(QMainWindow):
         self.video_scene.addItem(self._video_canvas)
         self.video_item_b.setParentItem(self._video_canvas)  # under A
         self.video_item.setParentItem(self._video_canvas)
+        # Flash sits in the scene above the video so the center hole shows frames
+        # (a translucent QWidget over QGraphicsVideoItem only reveals black).
+        self.flash_overlay = PhotoFlashItem(self._video_canvas)
+        self.flash_overlay.setVisible(False)
         self.video_view = QGraphicsView(self.video_scene)
         self.video_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_view.setFrameShape(QFrame.Shape.NoFrame)
@@ -476,6 +502,15 @@ class MainWindow(QMainWindow):
         self.mask_overlay.video_selected.connect(self._on_preview_video_selected)
         self.crop_overlay = CropOverlay(self.video_view)
         self.crop_overlay.hide()
+        self.subtitle_overlay = SubtitleOverlay(self.video_view)
+        self.subtitle_overlay.hide()
+        self._subtitle_editing = False
+        self._subtitle_clip_id = ""
+        self._subtitle_progress: QProgressDialog | None = None
+        self.subtitle_cleaner = SubtitleCleaner(self)
+        self.subtitle_cleaner.progress.connect(self._on_subtitle_progress)
+        self.subtitle_cleaner.finished.connect(self._on_subtitle_finished)
+        self.subtitle_cleaner.failed.connect(self._on_subtitle_failed)
         self.video_view.installEventFilter(self)
         # Coalesce splitter/panel resizes so the canvas re-fits the preview window.
         self._preview_fit_timer = QTimer(self)
@@ -489,6 +524,14 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_ui()
         self._bind()
+        self._restoring_session = False
+        self._session_timer = QTimer(self)
+        self._session_timer.setSingleShot(True)
+        self._session_timer.setInterval(900)
+        self._session_timer.timeout.connect(self._save_session)
+        self.project.changed.connect(self._schedule_session_save)
+        self.project.mask_changed.connect(lambda *_: self._schedule_session_save())
+        self._restore_last_session()
         self._sync_props()
         self._update_time_labels()
         self._sync_mask_overlay()
@@ -995,6 +1038,31 @@ class MainWindow(QMainWindow):
         crop_edit_l.addWidget(self.btn_crop_cancel)
         self.crop_edit_bar.hide()
         left_slot.addWidget(self.crop_edit_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.subtitle_edit_bar = QWidget()
+        self.subtitle_edit_bar.setObjectName("cropEditBar")
+        self.subtitle_edit_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.subtitle_edit_bar.setAutoFillBackground(False)
+        sub_edit_l = QHBoxLayout(self.subtitle_edit_bar)
+        sub_edit_l.setContentsMargins(0, 0, 0, 0)
+        sub_edit_l.setSpacing(4)
+        self.subtitle_hint = QLabel("Зона субтитрів")
+        self.subtitle_hint.setObjectName("timeLabel")
+        self.btn_subtitle_apply = QPushButton("Прибрати")
+        self.btn_subtitle_apply.setObjectName("cropEditBtn")
+        self.btn_subtitle_apply.setToolTip(
+            "Проаналізувати зону і прибрати впалений текст з кліпу"
+        )
+        self.btn_subtitle_apply.clicked.connect(self._apply_subtitle_remove)
+        self.btn_subtitle_cancel = QPushButton("Скасувати")
+        self.btn_subtitle_cancel.setObjectName("cropEditBtn")
+        self.btn_subtitle_cancel.clicked.connect(self._cancel_subtitle_edit)
+        sub_edit_l.addWidget(self.subtitle_hint)
+        sub_edit_l.addWidget(self.btn_subtitle_apply)
+        sub_edit_l.addWidget(self.btn_subtitle_cancel)
+        self.subtitle_edit_bar.hide()
+        left_slot.addWidget(self.subtitle_edit_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+
         left_slot.addStretch(1)
         transport.addLayout(left_slot, 1)
 
@@ -1110,49 +1178,31 @@ class MainWindow(QMainWindow):
         speed_wrap = QWidget()
         speed_wrap.setObjectName("speedRow")
         speed_wrap.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        speed_row = QHBoxLayout(speed_wrap)
-        speed_row.setSpacing(0)
-        speed_row.setContentsMargins(8, 4, 6, 4)
-        speed_lbl = QLabel("Швидкість:")
+        speed_col = QVBoxLayout(speed_wrap)
+        speed_col.setSpacing(4)
+        speed_col.setContentsMargins(8, 6, 8, 8)
+        speed_top = QHBoxLayout()
+        speed_top.setContentsMargins(0, 0, 0, 0)
+        speed_top.setSpacing(0)
+        speed_lbl = QLabel("Швидкість")
         speed_lbl.setObjectName("speedLabel")
-        speed_row.addWidget(speed_lbl, 0)
-        speed_row.addStretch(1)
-        self.speed_spin = QSpinBox()
-        self.speed_spin.setObjectName("speedSpin")
-        self.speed_spin.setRange(25, 400)
-        self.speed_spin.setSuffix("%")
-        self.speed_spin.setValue(100)
-        self.speed_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.speed_spin.setFixedWidth(64)
-        self.speed_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.speed_spin.setFrame(False)
-        self.speed_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        le = self.speed_spin.lineEdit()
-        if le is not None:
-            le.setReadOnly(True)
-            le.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.speed_spin.valueChanged.connect(self._on_speed)
-        self.speed_spin.valueChanged.connect(self._clear_speed_selection)
-        speed_row.addWidget(self.speed_spin, 0)
-        speed_row.addStretch(1)
-        speed_btns = QVBoxLayout()
-        speed_btns.setContentsMargins(0, 0, 0, 0)
-        speed_btns.setSpacing(3)
-        self.speed_up = QToolButton()
-        self.speed_up.setObjectName("spinChevron")
-        self.speed_up.setText("▲")
-        self.speed_up.setAutoRaise(True)
-        self.speed_up.setFixedSize(26, 16)
-        self.speed_up.clicked.connect(self.speed_spin.stepUp)
-        self.speed_down = QToolButton()
-        self.speed_down.setObjectName("spinChevron")
-        self.speed_down.setText("▼")
-        self.speed_down.setAutoRaise(True)
-        self.speed_down.setFixedSize(26, 16)
-        self.speed_down.clicked.connect(self.speed_spin.stepDown)
-        speed_btns.addWidget(self.speed_up)
-        speed_btns.addWidget(self.speed_down)
-        speed_row.addLayout(speed_btns, 0)
+        self.speed_value = QLabel("100%")
+        self.speed_value.setObjectName("speedValue")
+        self.speed_value.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        speed_top.addWidget(speed_lbl, 0)
+        speed_top.addStretch(1)
+        speed_top.addWidget(self.speed_value, 0)
+        speed_col.addLayout(speed_top)
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setObjectName("speedSlider")
+        self.speed_slider.setRange(25, 400)
+        self.speed_slider.setValue(100)
+        self.speed_slider.setPageStep(25)
+        self.speed_slider.setSingleStep(5)
+        self.speed_slider.valueChanged.connect(self._on_speed)
+        speed_col.addWidget(self.speed_slider)
 
         vol_speed = QVBoxLayout()
         vol_speed.setContentsMargins(0, 0, 0, 0)
@@ -1169,6 +1219,12 @@ class MainWindow(QMainWindow):
         self.mask_combo.addItem("Накласти маску зображення…", "image")
         self.mask_combo.activated.connect(self._on_mask_add)
         props_l.addWidget(self.mask_combo)
+
+        self.effect_combo = QComboBox()
+        self.effect_combo.addItem("Додати ефект...", "")
+        self.effect_combo.addItem("Фотоспалах", EFFECT_PHOTO_FLASH)
+        self.effect_combo.activated.connect(self._on_effect_add)
+        props_l.addWidget(self.effect_combo)
 
         format_row = QHBoxLayout()
         format_row.setContentsMargins(0, 4, 0, 2)
@@ -1286,6 +1342,8 @@ class MainWindow(QMainWindow):
         self.timeline.cover_clicked.connect(self.change_cover_frame)
         self.timeline.volume_edit_started.connect(self._on_volume_edit_started)
         self.timeline.volume_dragged.connect(self._on_volume_dragged)
+        self.timeline.flash_edit_started.connect(self._on_flash_edit_started)
+        self.timeline.flash_dragged.connect(self._on_flash_dragged)
         timeline_l.addWidget(self.timeline, 1)
         timeline_frame.setMinimumHeight(120)
         self.timeline_frame = timeline_frame
@@ -1408,9 +1466,12 @@ class MainWindow(QMainWindow):
 
     def _ensure_filmstrips(self) -> None:
         for item in self.project.sources:
-            if not item.preview_path and is_heavy_source(item.path):
-                continue
-            self.filmstrip.ensure(item.path, item.playable_path())
+            # Always register decode path so timeline paint can use proxy/original.
+            # Skip warm-first on heavy files without proxy (avoids multi-GB seeks).
+            warm = bool(item.preview_path) or not is_heavy_source(item.path)
+            self.filmstrip.ensure(
+                item.path, item.playable_path(), warm_first=warm
+            )
 
     def _sources_signature(self) -> tuple:
         return tuple(
@@ -1433,12 +1494,101 @@ class MainWindow(QMainWindow):
         # Keep decoder on the same file when possible — only seek.
         self._apply_playhead_to_player()
 
+    def _schedule_session_save(self) -> None:
+        if self._restoring_session:
+            return
+        self._session_timer.start()
+
+    def _session_payload(self) -> dict:
+        tl = getattr(self, "timeline", None)
+        return project_to_dict(
+            self.project,
+            timeline_px_per_ms=float(getattr(tl, "_px_per_ms", 0.08) or 0.08)
+            if tl is not None
+            else None,
+            timeline_scroll_ms=int(getattr(tl, "_scroll_ms", 0) or 0)
+            if tl is not None
+            else None,
+            timeline_user_zoomed=bool(getattr(tl, "_user_zoomed", False))
+            if tl is not None
+            else None,
+        )
+
+    def _save_session(self) -> None:
+        if self._restoring_session:
+            return
+        try:
+            save_session(self._session_payload())
+        except OSError:
+            pass
+
+    def _restore_last_session(self) -> None:
+        data = load_session()
+        if not data:
+            return
+        self._restoring_session = True
+        try:
+            n = apply_dict_to_project(self.project, data)
+            if n <= 0 and not self.project.sources:
+                return
+            # Timeline zoom / scroll from last session.
+            tl_data = data.get("timeline") if isinstance(data.get("timeline"), dict) else {}
+            if getattr(self, "timeline", None) is not None:
+                if self.project.clips:
+                    self.timeline._had_clips = True
+                if tl_data:
+                    if tl_data.get("user_zoomed") or tl_data.get("px_per_ms") is not None:
+                        self.timeline._user_zoomed = True
+                    if tl_data.get("px_per_ms") is not None:
+                        try:
+                            self.timeline._px_per_ms = float(tl_data["px_per_ms"])
+                        except (TypeError, ValueError):
+                            pass
+                    if tl_data.get("scroll_ms") is not None:
+                        try:
+                            self.timeline._scroll_ms = max(0, int(tl_data["scroll_ms"]))
+                        except (TypeError, ValueError):
+                            pass
+            for item in self.project.sources:
+                self._ensure_item_preview(item)
+            self._last_sources_sig = ()
+            self._sync_aspect_buttons()
+            self.project.changed.emit()
+            self.project.playhead_changed.emit(self.project.playhead_ms)
+            self.project.selection_changed.emit(self.project.selected_clip_id)
+            self._ensure_player_source()
+            self._fit_video_item()
+            self.timeline.update()
+            if self.project.clips or self.project.sources:
+                self.status("Відновлено останній проєкт")
+        except Exception:
+            # Corrupt session must not block startup.
+            pass
+        finally:
+            self._restoring_session = False
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._session_timer.stop()
+        self._save_session()
+        super().closeEvent(event)
+
     def _on_volume_edit_started(self, clip_id: str) -> None:
         self.project.select_clip(clip_id)
         self.project.checkpoint()
 
     def _on_volume_dragged(self, clip_id: str, pct: int) -> None:
         self.project.set_clip_volume(clip_id, pct, checkpoint=False)
+
+    def _on_flash_edit_started(self, clip_id: str, effect_id: str) -> None:
+        self.project.select_clip(clip_id)
+        self.project.checkpoint()
+        self._activate_effect_layer(effect_id)
+
+    def _on_flash_dragged(self, clip_id: str, effect_id: str, at_ms: int) -> None:
+        self.project.set_photo_flash_at_ms(clip_id, effect_id, at_ms, checkpoint=False)
+        self._sync_effects_list()
+        self._sync_flash_overlay()
+        self.timeline.update()
 
     def _on_project_volume_changed(self, clip_id: str, pct: int) -> None:
         clip = self.project.clip_by_id(clip_id)
@@ -1535,7 +1685,11 @@ class MainWindow(QMainWindow):
         if not self.project.remove_source(path):
             return
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
-            self.player.stop()
+            try:
+                if self.player.mediaStatus() != QMediaPlayer.MediaStatus.EndOfMedia:
+                    self.player.pause()
+            except Exception:
+                pass
 
     def import_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Імпорт відео", "", VIDEO_FILTER)
@@ -1706,6 +1860,7 @@ class MainWindow(QMainWindow):
             self.player.pause()
             self.player_b.pause()
             return
+        self._finishing_playback = False
         clip, _, _ = self.project.clip_at_playhead()
         if clip is not None and self._waiting_for_proxy(clip.source_path):
             self._play_when_proxy_ready.add(str(Path(clip.source_path).resolve()))
@@ -1714,53 +1869,55 @@ class MainWindow(QMainWindow):
                 0,
             )
             return
-        self._ensure_player_source()
+        # After EndOfMedia the pipeline is stuck — revive source (no stop/seek).
+        at_end = self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+        if at_end:
+            self._eof_revive_play = True
+        self._ensure_player_source(force=at_end)
         self._sync_transition_preview()
-        self.player.play()
-        if self._transition_preview_active:
-            self.player_b.play()
+        if not at_end:
+            self.player.play()
+            if self._transition_preview_active:
+                self.player_b.play()
 
-    def nudge(self, frames: int) -> None:
-        step = int(round(1000 / 30 * frames))
-        self.seek_ms(self.project.playhead_ms + step, immediate=True)
+    def nudge(self, direction: int) -> None:
+        """←/→ : pause if playing, jump 100 ms (10 steps / s), show that frame."""
+        if not self.project.clips:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+            self.player_b.pause()
+            self._end_transition_preview()
+        step = 100 if direction >= 0 else -100
+        self.seek_ms(self.project.playhead_ms + step, immediate=True, force_seek=True)
 
     def _on_scrubbing_changed(self, active: bool) -> None:
         self._scrubbing = active
         if active:
-            self._was_playing_before_scrub = (
+            # Nudge playhead while playing → immediate pause (stay paused after).
+            playing = (
                 self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
             )
-            if self._was_playing_before_scrub:
+            self._was_playing_before_scrub = False
+            if playing:
                 self.player.pause()
                 self.player_b.pause()
             # Mute during scrub so WMF isn't also decoding/resyncing audio.
             self.audio.setMuted(True)
             self.audio_b.setMuted(True)
-        else:
-            self._scrub_ui_timer.stop()
-            self._flush_scrub_ui()
-            self._flush_player_seek()
-            clip, _, _ = self.project.clip_at_playhead()
-            # Mute during scrub so the decoder isn't also resyncing audio.
-            self.audio.setMuted(True)
-            self.audio_b.setMuted(True)
             # One player only while dragging — dual dissolve seeks freeze hard.
             self._end_transition_preview()
-            # Scrubbing the original (proxy still cooking) needs fewer seeks.
-            clip, _, _ = self.project.clip_at_playhead()
-            using_proxy = False
-            if clip is not None:
-                item = self._find_source(clip.source_path)
-                using_proxy = bool(
-                    item is not None
-                    and item.preview_path
-                    and Path(item.preview_path).is_file()
-                )
-            self._scrub_seek_timer.setInterval(90 if using_proxy else 180)
+            self._scrub_seek_timer.setInterval(250)
+            self._scrub_ui_timer.setInterval(250)
         else:
-            self._scrub_seek_timer.setInterval(90)
+            self._scrub_seek_timer.setInterval(250)
+            self._scrub_ui_timer.setInterval(250)
             self._scrub_ui_timer.stop()
             self._flush_scrub_ui()
+            # Exact frame on release — after the decoder is no longer busy.
+            self._force_player_seek = True
+            self._seek_busy = False
+            self._seek_busy_timer.stop()
             self._flush_player_seek()
             clip, _, _ = self.project.clip_at_playhead()
             if clip is not None:
@@ -1769,23 +1926,24 @@ class MainWindow(QMainWindow):
             else:
                 self.audio.setMuted(False)
             self._sync_transition_preview()
-            if self._was_playing_before_scrub:
-                self.player.play()
-                if self._transition_preview_active:
-                    self.player_b.play()
-            self._was_playing_before_scrub = False
+            # Do not auto-resume — scrub always leaves playback paused.
 
     def _on_scrub_moved(self, ms: int) -> None:
         self.seek_ms(ms, immediate=False)
 
-    def seek_ms(self, ms: int, *, immediate: bool = True) -> None:
+    def seek_ms(self, ms: int, *, immediate: bool = True, force_seek: bool = False) -> None:
+        total = max(0, self.project.total_duration_ms())
+        ms = max(0, min(int(ms), total))
         self.project.set_playhead(ms, emit=False)
+        if force_seek:
+            self._force_player_seek = True
         if immediate:
             self._scrub_ui_timer.stop()
             self._scrub_seek_timer.stop()
             self.timeline.ensure_playhead_visible()
             self.timeline.update()
             self._update_time_labels()
+            self._sync_flash_overlay()
             self._pending_player_seek_ms = ms
             self._flush_player_seek()
         else:
@@ -1805,19 +1963,32 @@ class MainWindow(QMainWindow):
         # Mask overlay sync waits until scrub ends (was freezing 6+ min originals).
         self.timeline.update()
         self._update_time_labels()
+        self._sync_flash_overlay()
+
+    def _flush_player_seek(self) -> None:
+        if self._pending_player_seek_ms is None:
+            return
+        ms = self._pending_player_seek_ms
+        self._pending_player_seek_ms = None
+        force = self._force_player_seek
+        self._force_player_seek = False
+        self._apply_playhead_to_player(ms, force_seek=force)
+
     def _on_playhead(self, ms: int) -> None:
         if self._syncing_from_player or self._scrubbing:
             self.timeline.ensure_playhead_visible()
             self.timeline.update()
             self._update_time_labels()
+            self._sync_flash_overlay()
             return
         self._apply_playhead_to_player(ms)
         self.timeline.ensure_playhead_visible()
         self.timeline.update()
         self._update_time_labels()
+        self._sync_flash_overlay()
 
     def _on_tick(self) -> None:
-        if self._scrubbing:
+        if self._scrubbing or self._finishing_playback:
             return
         if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             return
@@ -1825,17 +1996,24 @@ class MainWindow(QMainWindow):
         clip, index, _ = self.project.clip_at_playhead()
         if clip is None:
             return
-        src_pos = self.player.position()
-        if src_pos < clip.in_ms or src_pos >= clip.out_ms:
+        try:
+            src_pos = int(self.player.position())
+        except Exception:
+            return
+        last = index + 1 >= len(self.project.clips)
+        # Last clip: pause ~100 ms before natural EOF. EndOfMedia + seek/stop Aborts Qt.
+        end_limit = clip.out_ms - (100 if last else 0)
+        end_limit = max(clip.in_ms + 1, end_limit)
+        if src_pos < clip.in_ms or src_pos >= end_limit:
             start = self.project.timeline_start_of(clip.id)
             next_t = start + clip.duration_ms()
-            if index + 1 < len(self.project.clips):
-                self.seek_ms(next_t, immediate=True)
-                self.player.play()
+            if not last:
+                # Soft handoff — never force-seek / stop() here (Qt Abort on Windows).
+                self.seek_ms(next_t, immediate=True, force_seek=False)
+                if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    self.player.play()
             else:
-                self.player.pause()
-                self.player_b.pause()
-                self.seek_ms(self.project.total_duration_ms(), immediate=True)
+                self._finish_playback(touch_player=True)
             return
         offset_src = src_pos - clip.in_ms
         offset_tl = int(round(offset_src * 100 / max(1, clip.speed_pct)))
@@ -1847,6 +2025,43 @@ class MainWindow(QMainWindow):
         self._sync_transition_preview(start + offset_tl)
         self.timeline.update()
         self._update_time_labels()
+        self._sync_flash_overlay()
+
+    def _finish_playback(self, *, touch_player: bool = True) -> None:
+        """Pause at timeline end. Never setPosition/stop after EndOfMedia (Qt Abort)."""
+        if self._finishing_playback:
+            return
+        self._finishing_playback = True
+        try:
+            if touch_player:
+                try:
+                    status = self.player.mediaStatus()
+                except Exception:
+                    status = None
+                # Any player command after EndOfMedia can Abort the process.
+                if status != QMediaPlayer.MediaStatus.EndOfMedia:
+                    try:
+                        self.player.pause()
+                    except Exception:
+                        pass
+                    try:
+                        self.player_b.pause()
+                    except Exception:
+                        pass
+            self._end_transition_preview()
+            end_ms = max(0, self.project.total_duration_ms() - 1)
+            self._syncing_from_player = True
+            self.project.set_playhead(end_ms, emit=False)
+            self._syncing_from_player = False
+            self.timeline.ensure_playhead_visible()
+            self.timeline.update()
+            self._update_time_labels()
+            self.btn_play.setIcon(tool_icons.icon_play())
+        finally:
+            QTimer.singleShot(150, self._clear_finishing_playback)
+
+    def _clear_finishing_playback(self) -> None:
+        self._finishing_playback = False
 
     def _on_player_pos(self, pos: int) -> None:
         pass
@@ -1857,13 +2072,62 @@ class MainWindow(QMainWindow):
             tool_icons.icon_pause() if playing else tool_icons.icon_play()
         )
 
+    def _revive_player_from_eof(self, play_path: str) -> None:
+        """Leave EndOfMedia without stop()/setPosition/empty QUrl (all can Abort)."""
+        play_path = str(play_path)
+        url = QUrl.fromLocalFile(play_path)
+        self._seek_busy = False
+        # Same-URL setSource is often a no-op — bounce via another local file if we have one.
+        bounce = self._last_play_path_b
+        if bounce and bounce != play_path and Path(bounce).is_file():
+            try:
+                self.player.setSource(QUrl.fromLocalFile(bounce))
+            except Exception:
+                pass
+        try:
+            self.player.setSource(url)
+        except Exception:
+            return
+        self._last_play_path = play_path
+
     def _on_media_status(self, status) -> None:
+        # Do not seek/stop on EndOfMedia — that aborts Qt Multimedia on Windows.
         if status in (
             QMediaPlayer.MediaStatus.LoadedMedia,
             QMediaPlayer.MediaStatus.BufferedMedia,
         ):
+            if self._eof_revive_seek_ms is not None:
+                pos = int(self._eof_revive_seek_ms)
+                play = self._eof_revive_play
+                self._eof_revive_seek_ms = None
+                self._eof_revive_play = False
+                self._apply_media_seek(self.player, pos, force=True)
+                if play:
+                    try:
+                        self.player.play()
+                    except Exception:
+                        pass
             if self._pending_show_first_frame:
                 self._show_first_frame()
+            return
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            if self._scrubbing or self._finishing_playback:
+                return
+            if self._transition_preview_active:
+                return
+            clip, index, _ = self.project.clip_at_playhead()
+            if clip is not None and index + 1 < len(self.project.clips):
+                start = self.project.timeline_start_of(clip.id)
+                next_t = start + clip.duration_ms()
+                self.seek_ms(next_t, immediate=True, force_seek=True)
+                self._eof_revive_play = True
+                try:
+                    self.player.play()
+                except Exception:
+                    pass
+                return
+            # Already at EOF — UI only, do not pause/seek/stop.
+            self._finish_playback(touch_player=False)
 
     def _active_clip(self):
         clip = self.project.selected_clip()
@@ -1890,18 +2154,30 @@ class MainWindow(QMainWindow):
             return
         play_path = self._playable_path(clip.source_path, prepare=True)
         url = QUrl.fromLocalFile(play_path)
-        if self.player.source() != url:
-            self.player.setSource(url)
-            self._last_play_path = play_path
-        self.player.pause()
+        stuck = self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+        if stuck or self.player.source() != url:
+            if stuck:
+                self._revive_player_from_eof(play_path)
+            else:
+                self.player.setSource(url)
+                self._last_play_path = play_path
+        if not stuck:
+            try:
+                self.player.pause()
+            except Exception:
+                pass
         self._apply_clip_audio_visual(clip, force_fit=True)
         # Source time = clip in-point (first frame of the trimmed range)
         pos = max(0, int(clip.in_ms))
         end = max(pos, int(clip.out_ms) - 1)
-        self.player.setPosition(pos)
-        # Nudge decoder: WMF often stays black until a tiny seek.
-        QTimer.singleShot(40, lambda p=pos, e=end: self.player.setPosition(min(p + 1, e)))
-        QTimer.singleShot(90, lambda p=pos: self.player.setPosition(p))
+        self._apply_media_seek(self.player, pos, force=True)
+        # Nudge decoder: WMF often stays black until a tiny seek (never raw setPosition on EOF).
+        QTimer.singleShot(
+            40, lambda p=pos, e=end: self._apply_media_seek(self.player, min(p + 1, e), force=True)
+        )
+        QTimer.singleShot(
+            90, lambda p=pos: self._apply_media_seek(self.player, p, force=True)
+        )
         QTimer.singleShot(120, self._fit_video_item)
         self._pending_show_first_frame = False
         self.timeline.ensure_playhead_visible()
@@ -1944,13 +2220,31 @@ class MainWindow(QMainWindow):
         play_path = self._playable_path(clip.source_path, prepare=True)
         url = QUrl.fromLocalFile(play_path)
         current = self.player.source()
-        if force or current != url:
-            was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-            self.player.setSource(url)
-            if was_playing:
-                self.player.play()
+        stuck_end = self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+        if force or stuck_end or current != url:
+            was_playing = (
+                self._eof_revive_play
+                or self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            )
+            if stuck_end:
+                clip_pos = max(0, int(clip.in_ms))
+                _, _, offset_tl = self.project.clip_at_playhead()
+                if offset_tl is not None:
+                    clip_pos = clip.in_ms + int(round(offset_tl * clip.speed_pct / 100))
+                    clip_pos = min(max(clip_pos, clip.in_ms), max(clip.in_ms, clip.out_ms - 1))
+                self._eof_revive_seek_ms = clip_pos
+                if was_playing:
+                    self._eof_revive_play = True
+                self._revive_player_from_eof(play_path)
+            else:
+                self.player.setSource(url)
+                self._last_play_path = play_path
+                self._seek_busy = False
+                if was_playing:
+                    self.player.play()
         self._apply_clip_audio_visual(clip)
-        self._apply_playhead_to_player()
+        if not stuck_end:
+            self._apply_playhead_to_player()
 
     @staticmethod
     def _compose_framing_norm(
@@ -2064,6 +2358,7 @@ class MainWindow(QMainWindow):
         self.video_view.centerOn(canvas.center())
         self._sync_mask_overlay()
         self._sync_crop_overlay()
+        self._sync_subtitle_overlay()
 
     def _toggle_preview_zoom_slider(self, checked: bool) -> None:
         box = getattr(self, "preview_zoom_box", None)
@@ -2378,6 +2673,9 @@ class MainWindow(QMainWindow):
                         f"{Path(fx.image_path).name if fx.image_path else '—'}"
                     )
                     chk_tip = "Увімкнути / вимкнути маску зображення"
+                elif is_photo_flash_kind(fx.kind):
+                    tip = "Ефект фотоспалах · короткий білий спалах на початку кліпу"
+                    chk_tip = "Увімкнути / вимкнути фотоспалах"
                 else:
                     tip = f"Клік — активувати · маска {fx.mask_pct:.0f}%"
                     chk_tip = "Увімкнути / вимкнути маску"
@@ -2434,11 +2732,39 @@ class MainWindow(QMainWindow):
                 it.setSelected(it.data(Qt.ItemDataRole.UserRole) == select_id)
             self.effects_list.blockSignals(False)
 
+    def _photo_flash_opacity(self, clip, local_ms: int) -> float:
+        """Peak white flash around each enabled photo-flash marker (~120 ms window)."""
+        if clip is None:
+            return 0.0
+        effects = getattr(clip, "photo_flash_effects", lambda **_k: [])(enabled_only=True)
+        if not effects:
+            return 0.0
+        t = max(0, int(local_ms))
+        best = 0.0
+        for fx in effects:
+            at = max(0, int(getattr(fx, "at_ms", 0) or 0))
+            dt = t - at
+            # Rise 40 ms before peak, fall 80 ms after.
+            if -40 <= dt <= 0:
+                best = max(best, (dt + 40) / 40.0)
+            elif 0 < dt <= 80:
+                best = max(best, 1.0 - dt / 80.0)
+        return max(0.0, min(1.0, best))
+
+    def _sync_flash_overlay(self) -> None:
+        # Cover the whole preview canvas (same space as the video working area).
+        canvas = self._video_canvas.rect()
+        self.flash_overlay.set_rect(canvas)
+        self.flash_overlay.setPos(0, 0)
+        clip, _, local = self.project.clip_at_playhead()
+        self.flash_overlay.set_strength(self._photo_flash_opacity(clip, local))
+
     def _sync_mask_overlay(self) -> None:
         self.mask_overlay.setGeometry(self.video_view.rect())
         self.mask_overlay.raise_()
         if self._crop_editing:
             self.crop_overlay.raise_()
+        self._sync_flash_overlay()
         # While crop/scale owns the preview, masks stay visible but not clickable.
         self.mask_overlay.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents,
@@ -2520,6 +2846,30 @@ class MainWindow(QMainWindow):
             self._sync_effects_list()
             self._sync_mask_overlay()
         self._fit_video_item()
+
+    def _on_effect_add(self, index: int) -> None:
+        kind = self.effect_combo.itemData(index)
+        self.effect_combo.blockSignals(True)
+        self.effect_combo.setCurrentIndex(0)
+        self.effect_combo.blockSignals(False)
+        if not kind:
+            return
+        if str(kind) == EFFECT_PHOTO_FLASH or is_photo_flash_kind(str(kind)):
+            eid = self.project.add_photo_flash_effect()
+            if eid:
+                self._ensure_playhead_on_clip(self.project.selected_clip_id)
+                self._sync_effects_list()
+                self._activate_effect_layer(eid)
+            else:
+                QMessageBox.information(
+                    self,
+                    "Додати ефект",
+                    "Спочатку додай кліп на смугу або вибери кліп.",
+                )
+                self._sync_effects_list()
+            self.timeline.update()
+            return
+        self._sync_effects_list()
 
     def pick_image_mask(self) -> None:
         """Open a folder/file dialog and apply PNG/SVG as overlay mask."""
@@ -2780,6 +3130,8 @@ class MainWindow(QMainWindow):
         select_framing_effect: bool = True,
     ) -> None:
         """Open crop/scale overlay; keep list selection on Video or framing row."""
+        if self._subtitle_editing:
+            self._cancel_subtitle_edit()
         clip = self.project.selected_clip()
         if clip is None:
             clip, _, _ = self.project.clip_at_playhead()
@@ -3035,35 +3387,80 @@ class MainWindow(QMainWindow):
         self.audio_b.setVolume(0.0)
         self.audio_b.setMuted(True)
 
-    def _seek_player_to_clip_offset(self, player: QMediaPlayer, clip, offset_tl: int) -> None:
+    def _on_seek_slot_free(self) -> None:
+        """Apply the latest queued seek after the decoder had a moment to settle."""
+        self._seek_busy = False
+        player = self._want_seek_player
+        pos = self._want_seek_source_ms
+        if player is None or pos is None:
+            return
+        try:
+            cur = int(player.position())
+        except Exception:
+            cur = -10_000
+        if abs(cur - pos) >= 16:
+            self._apply_media_seek(player, pos, force=True)
+
+    def _apply_media_seek(
+        self, player: QMediaPlayer, source_pos: int, *, force: bool = False
+    ) -> None:
+        """Single-flight setPosition — never stop()/seek on EndOfMedia (Qt Abort)."""
+        self._want_seek_player = player
+        self._want_seek_source_ms = int(source_pos)
+        if self._seek_busy and not force:
+            return
+        try:
+            status = player.mediaStatus()
+            if status == QMediaPlayer.MediaStatus.EndOfMedia:
+                # Revive pipeline, then seek on LoadedMedia — raw setPosition Aborts.
+                if player is self.player:
+                    src = self.player.source()
+                    play_path = src.toLocalFile() if src is not None else self._last_play_path
+                    if play_path:
+                        self._eof_revive_seek_ms = int(source_pos)
+                        self._revive_player_from_eof(play_path)
+                return
+            if status in (
+                QMediaPlayer.MediaStatus.LoadingMedia,
+                QMediaPlayer.MediaStatus.InvalidMedia,
+                QMediaPlayer.MediaStatus.NoMedia,
+            ):
+                return
+            cur = int(player.position())
+            min_delta = 1 if force else (40 if not self._scrubbing else 80)
+            if abs(cur - source_pos) < min_delta:
+                return
+            player.setPosition(int(source_pos))
+        except Exception:
+            return
+        self._seek_busy = True
+        self._seek_busy_timer.start()
+
+    def _seek_player_to_clip_offset(
+        self,
+        player: QMediaPlayer,
+        clip,
+        offset_tl: int,
+        *,
+        force: bool = False,
+    ) -> None:
         source_pos = clip.in_ms + int(round(offset_tl * clip.speed_pct / 100))
         source_pos = min(max(source_pos, clip.in_ms), max(clip.in_ms, clip.out_ms - 1))
-        min_delta = 120 if self._scrubbing else 40
-        if abs(player.position() - source_pos) >= min_delta:
-            player.setPosition(source_pos)
-
-    def _sync_transition_preview(self, timeline_ms: int | None = None) -> None:
-        """Live dissolve in the preview for the last N ms before a clip join."""
-        t = self.project.playhead_ms if timeline_ms is None else int(timeline_ms)
-        zone = self._transition_zone_at(t)
-        if self._scrubbing:
-            item = self._find_source(clip.source_path)
-            using_proxy = bool(
-                item is not None
-                and item.preview_path
-                and Path(item.preview_path).is_file()
-            )
-            min_delta = 120 if using_proxy else 280
-        else:
-            min_delta = 40
-        if abs(player.position() - source_pos) >= min_delta:
-            player.setPosition(source_pos)
+        self._apply_media_seek(player, source_pos, force=force)
 
     def _sync_transition_preview(self, timeline_ms: int | None = None) -> None:
         """Live dissolve in the preview for the last N ms before a clip join."""
         if self._scrubbing:
             # Dual-player seeks while dragging lock the UI on long sources.
             return
+        t = self.project.playhead_ms if timeline_ms is None else int(timeline_ms)
+        zone = self._transition_zone_at(t)
+        if zone is None:
+            was = self._transition_preview_active
+            self._end_transition_preview()
+            if was:
+                clip, _, _ = self.project.clip_at_playhead()
+                if clip is not None:
                     self._apply_clip_audio_visual(clip)
             return
 
@@ -3121,29 +3518,41 @@ class MainWindow(QMainWindow):
             self.video_item_b, clip, size, allow_live=False
         )
 
-    def _apply_playhead_to_player(self, timeline_ms: int | None = None) -> None:
+    def _apply_playhead_to_player(
+        self, timeline_ms: int | None = None, *, force_seek: bool = False
+    ) -> None:
         if timeline_ms is not None:
-            self.project.playhead_ms = int(timeline_ms)
+            self.project.set_playhead(int(timeline_ms), emit=False)
         t = int(self.project.playhead_ms)
-        if self._transition_zone_at(t) is not None:
-            self._sync_transition_preview(t)
-            return
-        self._end_transition_preview()
-        clip, _, offset_tl = self.project.clip_at_playhead()
-        if clip is None:
-            return
-        if self._waiting_for_proxy(clip.source_path):
         if not self._scrubbing and self._transition_zone_at(t) is not None:
             self._sync_transition_preview(t)
             return
         if not self._scrubbing:
             self._end_transition_preview()
+        clip, _, offset_tl = self.project.clip_at_playhead()
+        if clip is None:
+            return
+        if self._waiting_for_proxy(clip.source_path):
+            return
+        play_path = self._playable_path(clip.source_path)
+        url = QUrl.fromLocalFile(play_path)
+        stuck = self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+        if stuck:
+            source_pos = clip.in_ms + int(round(offset_tl * clip.speed_pct / 100))
+            source_pos = min(max(source_pos, clip.in_ms), max(clip.in_ms, clip.out_ms - 1))
+            self._eof_revive_seek_ms = source_pos
+            self._revive_player_from_eof(play_path)
+            self._apply_clip_audio_visual(clip, force_fit=True)
+            return
+        if play_path != self._last_play_path or self.player.source() != url:
             self.player.setSource(url)
             self._last_play_path = play_path
             self._apply_clip_audio_visual(clip, force_fit=True)
         elif clip.id != self._last_av_clip_id:
             self._apply_clip_audio_visual(clip, force_fit=True)
-        self._seek_player_to_clip_offset(self.player, clip, offset_tl)
+        self._seek_player_to_clip_offset(
+            self.player, clip, offset_tl, force=force_seek
+        )
 
     def _update_time_labels(self) -> None:
         total_ms = self.project.total_duration_ms()
@@ -3161,24 +3570,25 @@ class MainWindow(QMainWindow):
         if clip is None:
             clip, _, _ = self.project.clip_at_playhead()
         blocked = clip is None
-        for w in (self.chk_mute, self.vol_slider, self.speed_spin, self.mask_combo):
+        for w in (self.chk_mute, self.vol_slider, self.speed_slider, self.mask_combo):
             w.blockSignals(True)
         if clip is None:
             self.chk_mute.setChecked(False)
             self.vol_slider.setValue(100)
             self.vol_label.setText("Гучність: —")
-            self.speed_spin.setValue(100)
+            self.speed_slider.setValue(100)
+            self.speed_value.setText("—")
         else:
             self.chk_mute.setChecked(clip.muted or clip.volume_pct == 0)
             self.vol_slider.setValue(0 if clip.muted else clip.volume_pct)
             self.vol_label.setText(f"Гучність: {0 if clip.muted else clip.volume_pct}%")
-            self.speed_spin.setValue(clip.speed_pct)
+            self.speed_slider.setValue(clip.speed_pct)
+            self.speed_value.setText(f"{clip.speed_pct}%")
         self.mask_combo.setCurrentIndex(0)
-        for w in (self.chk_mute, self.vol_slider, self.speed_spin, self.mask_combo):
+        for w in (self.chk_mute, self.vol_slider, self.speed_slider, self.mask_combo):
             w.blockSignals(False)
             w.setEnabled(not blocked)
-        self.speed_up.setEnabled(not blocked)
-        self.speed_down.setEnabled(not blocked)
+        self.speed_value.setEnabled(not blocked)
         if self.btn_crop is not None:
             self.btn_crop.setEnabled(not blocked)
         if getattr(self, "btn_mirror_preview", None) is not None:
@@ -3213,15 +3623,8 @@ class MainWindow(QMainWindow):
         self.project.set_selected_volume(value)
         self._ensure_player_source()
 
-    def _clear_speed_selection(self, *_args) -> None:
-        def _deselect() -> None:
-            le = self.speed_spin.lineEdit()
-            if le is not None and le.hasSelectedText():
-                le.deselect()
-
-        QTimer.singleShot(0, _deselect)
-
     def _on_speed(self, value: int) -> None:
+        self.speed_value.setText(f"{int(value)}%")
         self.project.set_selected_speed(value)
         self._ensure_player_source()
 
@@ -3234,6 +3637,127 @@ class MainWindow(QMainWindow):
         # canvas and video that sits outside the picture bounds.
         self.crop_overlay.set_video_rect(self._full_video_content_rect())
         self.crop_overlay.raise_()
+
+    def _sync_subtitle_overlay(self) -> None:
+        self.subtitle_overlay.setGeometry(self.video_view.rect())
+        if not self._subtitle_editing:
+            return
+        # Map zone onto the actual video picture (source frame coords).
+        self.subtitle_overlay.set_video_rect(self._video_content_rect())
+        self.subtitle_overlay.raise_()
+
+    def _begin_subtitle_edit(self, clip_id: str = "") -> None:
+        if self.subtitle_cleaner.is_busy():
+            self.status("Очищення субтитрів уже виконується")
+            return
+        if self._crop_editing:
+            self._abandon_crop_edit()
+        clip = self.project.clip_by_id(clip_id) if clip_id else self.project.selected_clip()
+        if clip is None:
+            self.status("Немає кліпу для очищення субтитрів")
+            return
+        self.project.select_clip(clip.id)
+        self._subtitle_clip_id = clip.id
+        self._subtitle_editing = True
+        self.subtitle_edit_bar.show()
+        self.crop_edit_bar.hide()
+        self.subtitle_overlay.begin()
+        self._ensure_player_source()
+        self._fit_video_item()
+        self._sync_subtitle_overlay()
+        self.status("Виділи зону з субтитрами і натисни «Прибрати»")
+
+    def _cancel_subtitle_edit(self) -> None:
+        self._subtitle_editing = False
+        self._subtitle_clip_id = ""
+        self.subtitle_overlay.end()
+        self.subtitle_edit_bar.hide()
+
+    def _subtitle_norm_for_source(self, clip) -> tuple[float, float, float, float]:
+        """Normalize overlay rect into source-frame space (undo preview mirror)."""
+        x, y, w, h = self.subtitle_overlay.norm_rect()
+        if clip is not None and getattr(clip, "mirror", False):
+            x = 1.0 - x - w
+        return (x, y, w, h)
+
+    def _apply_subtitle_remove(self) -> None:
+        if self.subtitle_cleaner.is_busy():
+            return
+        clip = self.project.clip_by_id(self._subtitle_clip_id) or self.project.selected_clip()
+        if clip is None:
+            self._cancel_subtitle_edit()
+            return
+        source = str(Path(clip.source_path).resolve())
+        if not Path(source).is_file():
+            QMessageBox.warning(self, "Субтитри", "Файл кліпу не знайдено.")
+            return
+        norm = self._subtitle_norm_for_source(clip)
+        self._subtitle_clip_id = clip.id
+        dlg = QProgressDialog("Прибираю субтитри…", "Скасувати", 0, 100, self)
+        dlg.setWindowTitle("Субтитри")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        dlg.canceled.connect(self.subtitle_cleaner.cancel)
+        self._subtitle_progress = dlg
+        dlg.show()
+        try:
+            self.subtitle_cleaner.start(
+                source,
+                norm,
+                in_ms=int(clip.in_ms),
+                out_ms=int(clip.out_ms),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._close_subtitle_progress()
+            QMessageBox.warning(self, "Субтитри", str(exc))
+
+    def _close_subtitle_progress(self) -> None:
+        dlg = self._subtitle_progress
+        self._subtitle_progress = None
+        if dlg is not None:
+            dlg.reset()
+            dlg.close()
+
+    def _on_subtitle_progress(self, frac: float) -> None:
+        dlg = self._subtitle_progress
+        if dlg is None:
+            return
+        dlg.setValue(max(0, min(100, int(round(float(frac) * 100)))))
+
+    def _on_subtitle_finished(self, path: str) -> None:
+        self._close_subtitle_progress()
+        clip = self.project.clip_by_id(self._subtitle_clip_id) or self.project.selected_clip()
+        self._cancel_subtitle_edit()
+        path = str(Path(path).resolve())
+        if not Path(path).is_file():
+            QMessageBox.warning(self, "Субтитри", "Очищений файл не створено.")
+            return
+        if clip is None:
+            self.import_paths([path])
+            self.status("Субтитри прибрано — файл додано в медіа")
+            return
+        self.project.checkpoint()
+        new_dur = probe_duration_ms(path) or max(1, clip.out_ms - clip.in_ms)
+        clip.source_path = path
+        clip.in_ms = 0
+        clip.out_ms = max(1, new_dur)
+        item = self.project.add_source(path, checkpoint=False)
+        if item is not None:
+            self._ensure_item_preview(item)
+        self.project.changed.emit()
+        self._ensure_player_source()
+        self._fit_video_item()
+        self.timeline.update()
+        self.status("Субтитри прибрано з кліпу")
+
+    def _on_subtitle_failed(self, message: str) -> None:
+        self._close_subtitle_progress()
+        text = (message or "").strip() or "Невідома помилка"
+        if "Скасовано" in text:
+            self.status("Очищення субтитрів скасовано")
+            return
+        QMessageBox.warning(self, "Субтитри", text)
 
     @staticmethod
     def _remap_rect_through_crop(
@@ -3757,6 +4281,8 @@ class MainWindow(QMainWindow):
         act_copy_mask.setEnabled(has_mask)
         act_paste_mask.setEnabled(self.project.has_mask_clipboard())
         menu.addSeparator()
+        act_subtitles = menu.addAction("Прибрати субтитри…")
+        menu.addSeparator()
         act_delete = menu.addAction("Видалити")
         chosen = menu.exec(global_pos)
         if chosen is None:
@@ -3789,6 +4315,8 @@ class MainWindow(QMainWindow):
                 self._fit_video_item()
                 self.timeline.update()
                 self.status("Маску вставлено")
+        elif chosen is act_subtitles:
+            self._begin_subtitle_edit(clip_id)
         elif chosen is act_delete:
             self.do_delete()
 

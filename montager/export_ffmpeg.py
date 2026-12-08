@@ -295,6 +295,18 @@ def _clip_image_masks(clip: TimelineClip) -> list[tuple[str, float, float, float
     return out
 
 
+def _clip_photo_flash_times(clip: TimelineClip) -> list[float]:
+    """Enabled photo-flash times in seconds on the clip timeline (after speed)."""
+    out: list[float] = []
+    for fx in getattr(clip, "effects", []) or []:
+        if not getattr(fx, "enabled", True):
+            continue
+        if getattr(fx, "kind", "") != "photo_flash":
+            continue
+        out.append(max(0.0, float(getattr(fx, "at_ms", 0) or 0) / 1000.0))
+    return out
+
+
 def _rasterize_mask_for_export(path: str, work: Path) -> Path:
     """Return a PNG path for ffmpeg overlay (SVG → temp PNG via Qt)."""
     src = Path(path)
@@ -344,6 +356,8 @@ def _clip_filters(
         if not getattr(fx, "enabled", True):
             continue
         kind = getattr(fx, "kind", "")
+        if kind == "photo_flash":
+            continue
         pct = max(1.0, min(45.0, float(getattr(fx, "mask_pct", 10.0) or 10.0)))
         p = pct / 100.0
         if kind in ("mask_top", "mask_both"):
@@ -477,6 +491,7 @@ def export_clip(
     )
 
     image_masks = _clip_image_masks(clip)
+    photo_flashes = _clip_photo_flash_times(clip)
     has_mask = any(
         getattr(fx, "enabled", True)
         and getattr(fx, "kind", "") in ("mask_top", "mask_bottom", "mask_both")
@@ -491,6 +506,7 @@ def export_clip(
         and abs(speed - 1.0) < 0.001
         and not clip.mirror
         and not has_mask
+        and not photo_flashes
         and not getattr(clip, "has_framing", lambda: False)()
         and clip.volume_pct == 100
         and not clip.muted
@@ -534,7 +550,7 @@ def export_clip(
     # keyframe snap that leaves extra frames at the end of a piece.
     encode_tail = _encode_tail(dest_path, drop_audio=drop_audio)
 
-    if not image_masks:
+    if not image_masks and not photo_flashes:
         cmd = [
             exe,
             "-y",
@@ -559,6 +575,12 @@ def export_clip(
             (_rasterize_mask_for_export(path, work), x, y, w, h)
             for path, x, y, w, h in image_masks
         ]
+        flash_png = None
+        if photo_flashes:
+            from montager.ui.photo_flash_overlay import render_photo_flash_png
+
+            # Exact size comes from scale2ref against the filtered frame.
+            flash_png = render_photo_flash_png(work / "photo_flash.png", 1920, 1080)
         # Seek/trim on the video input; loop still images for the same duration.
         cmd = [
             exe,
@@ -572,6 +594,10 @@ def export_clip(
         ]
         for png, _x, _y, _w, _h in prepared:
             cmd.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(png)])
+        flash_input_index = None
+        if flash_png is not None:
+            flash_input_index = 1 + len(prepared)
+            cmd.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(flash_png)])
         filters = [f"[0:v]{','.join(vf)}[base]"]
         cur = "base"
         for i, (_png, x, y, w, h) in enumerate(prepared, start=1):
@@ -584,6 +610,19 @@ def export_clip(
                 f"[{ov}s]format=rgba[{ov}];"
                 f"[{cur}s][{ov}]overlay="
                 f"x=main_w*{x:.6f}:y=main_h*{y:.6f}:format=auto[{out}]"
+            )
+            cur = out
+        if flash_input_index is not None and photo_flashes:
+            parts = [
+                f"between(t\\,{st:.3f}\\,{st + 0.12:.3f})" for st in photo_flashes
+            ]
+            enable = "+".join(parts)
+            out = "vflash"
+            filters.append(
+                f"[{flash_input_index}:v][{cur}]scale2ref=w=iw:h=ih:flags=bicubic"
+                f"[flashsrc][{cur}s];"
+                f"[flashsrc]format=rgba[flash];"
+                f"[{cur}s][flash]overlay=x=0:y=0:format=auto:enable='{enable}'[{out}]"
             )
             cur = out
         # Audio must live inside filter_complex — a sibling ``-af`` is ignored.

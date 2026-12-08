@@ -15,6 +15,7 @@ MASK_BOTH = "mask_both"
 MASK_IMAGE = "mask_image"
 FRAME_CROP = "frame_crop"  # scale / position video on black canvas
 FRAME_AREA = "frame_area"  # classic content crop (select region → fill frame)
+EFFECT_PHOTO_FLASH = "photo_flash"  # brief white photo-flash at at_ms within the clip
 
 MASK_KIND_LABELS = {
     MASK_TOP: "Маска зверху",
@@ -23,6 +24,7 @@ MASK_KIND_LABELS = {
     MASK_IMAGE: "Маска зображення",
     FRAME_CROP: "Масштаб кадру",
     FRAME_AREA: "Кроп області",
+    EFFECT_PHOTO_FLASH: "Фотоспалах",
 }
 
 FRAME_MODE_AREA = "area"
@@ -90,6 +92,10 @@ def is_framing_kind(kind: str) -> bool:
     return kind in (FRAME_AREA, FRAME_CROP)
 
 
+def is_photo_flash_kind(kind: str) -> bool:
+    return kind == EFFECT_PHOTO_FLASH
+
+
 @dataclass
 class MediaItem:
     path: str
@@ -119,10 +125,15 @@ class ClipEffect:
     image_y: float = 0.0
     image_w: float = 1.0
     image_h: float = 1.0
+    # Timeline offset within the clip (ms) for timed effects like photo flash.
+    at_ms: int = 0
 
     def label_uk(self) -> str:
         if self.kind == MASK_IMAGE and self.image_path:
             return f"Маска · {Path(self.image_path).name}"
+        if self.kind == EFFECT_PHOTO_FLASH:
+            sec = max(0, int(self.at_ms)) / 1000.0
+            return f"Фотоспалах · {sec:.2f}s"
         return MASK_KIND_LABELS.get(self.kind, self.kind)
 
     def image_norm(self) -> tuple[float, float, float, float]:
@@ -144,6 +155,7 @@ class ClipEffect:
             image_y=self.image_y,
             image_w=self.image_w,
             image_h=self.image_h,
+            at_ms=int(self.at_ms),
         )
 
     def clone_same_id(self) -> ClipEffect:
@@ -157,6 +169,7 @@ class ClipEffect:
             image_y=self.image_y,
             image_w=self.image_w,
             image_h=self.image_h,
+            at_ms=int(self.at_ms),
         )
 
 
@@ -215,6 +228,19 @@ class TimelineClip:
 
     def has_mask(self, *, enabled_only: bool = False) -> bool:
         return bool(self.mask_effects(enabled_only=enabled_only))
+
+    def photo_flash_effects(self, *, enabled_only: bool = False) -> list[ClipEffect]:
+        out: list[ClipEffect] = []
+        for fx in self.effects:
+            if not is_photo_flash_kind(fx.kind):
+                continue
+            if enabled_only and not fx.enabled:
+                continue
+            out.append(fx)
+        return out
+
+    def has_photo_flash(self, *, enabled_only: bool = False) -> bool:
+        return bool(self.photo_flash_effects(enabled_only=enabled_only))
 
     @staticmethod
     def _rect_non_identity(x: float, y: float, w: float, h: float) -> bool:

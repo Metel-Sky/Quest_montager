@@ -15,7 +15,7 @@ from PySide6.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QSizePolicy, QToolButton, QWidget
+from PySide6.QtWidgets import QSizePolicy, QToolButton, QToolTip, QWidget
 
 from montager.project import Project
 from montager.ui import icons as tool_icons
@@ -72,6 +72,14 @@ MASK_BADGE_BG = "#d4a017"
 MASK_BADGE_FG = "#1a1a1a"
 MASK_BADGE_H = 14
 MASK_DROP_HL = "#f5c518"
+# Photo-flash marker: vertical light-pink scrubber + red ball on top.
+FLASH_STRIP_ABOVE = 10  # px the strip extends above the video lane
+FLASH_STRIP_W = 2
+FLASH_BALL_D = 5
+FLASH_STRIP_COLOR = "#f7b6c8"  # light pink
+FLASH_BALL_COLOR = "#e23d3d"
+FLASH_TIP_TEXT = "ефект фотоспалах"
+FLASH_TIP_DELAY_MS = 1000
 
 
 def _stack_h() -> int:
@@ -92,6 +100,8 @@ class TimelineWidget(QWidget):
     volume_dragged = Signal(str, int)  # clip_id, volume_pct (live, no undo)
     volume_edit_started = Signal(str)  # clip_id — checkpoint once in main window
     mask_transfer = Signal(str, str, bool)  # from_clip_id, to_clip_id, copy
+    flash_dragged = Signal(str, str, int)  # clip_id, effect_id, at_ms (live)
+    flash_edit_started = Signal(str, str)  # clip_id, effect_id — checkpoint once
 
     def __init__(self, project: Project, parent=None) -> None:
         super().__init__(parent)
@@ -120,6 +130,20 @@ class TimelineWidget(QWidget):
         self._transition_from_id = ""
         self._transition_hover_join = -1  # left-clip index of target join
         self._mask_badge_rects: dict[str, QRect] = {}
+        self._flash_ball_rects: dict[str, QRect] = {}  # effect_id → hit rect
+        self._flash_strip_rects: dict[str, QRect] = {}  # effect_id → hit rect
+        # effect_id → (clip_id, clip_start_ms, clip_dur_ms)
+        self._flash_meta: dict[str, tuple[str, int, int]] = {}
+        self._flash_tip_effect = ""
+        self._flash_tip_timer = QTimer(self)
+        self._flash_tip_timer.setSingleShot(True)
+        self._flash_tip_timer.setInterval(FLASH_TIP_DELAY_MS)
+        self._flash_tip_timer.timeout.connect(self._show_flash_tip)
+        self._drag_flash = False
+        self._flash_drag_clip = ""
+        self._flash_drag_effect = ""
+        self._flash_drag_start_ms = 0
+        self._flash_drag_dur = 0
         self._drag_mask = False
         self._pending_mask_id = ""
         self._mask_drop_target = ""
@@ -232,7 +256,8 @@ class TimelineWidget(QWidget):
         return int((ms - self._scroll_ms) * self._px_per_ms) + GUTTER_W
 
     def x_to_ms(self, x: int) -> int:
-        return int(self._scroll_ms + (x - GUTTER_W) / max(1e-9, self._px_per_ms))
+        ms = int(self._scroll_ms + (x - GUTTER_W) / max(1e-9, self._px_per_ms))
+        return max(0, ms)
 
     def _usable_width(self) -> int:
         return max(80, self.width() - GUTTER_W - 8)
@@ -403,12 +428,15 @@ class TimelineWidget(QWidget):
         if not samples:
             samples = [vis_src0]
 
-        allow_disk = not self._drag_playhead
+        # Always read cached thumbs from disk/memory while scrubbing; only pause
+        # new ffmpeg extracts so the playhead stays responsive.
+        enqueue = not self._drag_playhead
         # First 4 slots: skip re-extract if a cached frame is within ±100 video frames.
         self.filmstrip.request_times(
             clip.source_path,
             samples,
-            allow_disk=allow_disk,
+            allow_disk=True,
+            enqueue=enqueue,
             sticky_first=STICKY_SLOT_COUNT,
             sticky_frames=STICKY_TOLERANCE_FRAMES,
         )
@@ -433,7 +461,8 @@ class TimelineWidget(QWidget):
                 clip.source_path,
                 sample,
                 exact=True,
-                allow_disk=allow_disk,
+                allow_disk=True,
+                enqueue=enqueue,
                 reuse_within_frames=STICKY_TOLERANCE_FRAMES if sticky else 0,
             )
             if pix is None or pix.isNull():
@@ -779,6 +808,83 @@ class TimelineWidget(QWidget):
                 return cid
         return None
 
+    def _draw_photo_flash_marker(
+        self,
+        painter: QPainter,
+        *,
+        clip_id: str,
+        effect_id: str,
+        clip_start_ms: int,
+        clip_dur_ms: int,
+        at_ms: int,
+        x1: int,
+        x2: int,
+        lane_top: int,
+    ) -> None:
+        """Vertical light-pink scrubber at ``at_ms``; red ball on top (10px above video)."""
+        dur = max(1, int(clip_dur_ms))
+        at = max(0, min(int(at_ms), dur - 1))
+        cx = self.ms_to_x(clip_start_ms + at)
+        # Keep the marker inside the clip body.
+        cx = max(x1, min(x2 - 1, cx))
+        strip_top = lane_top - FLASH_STRIP_ABOVE
+        strip_h = TRACK_H + FLASH_STRIP_ABOVE
+        strip = QRect(cx - FLASH_STRIP_W // 2, strip_top, FLASH_STRIP_W, strip_h)
+        if strip.height() < 4:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(FLASH_STRIP_COLOR))
+        painter.drawRect(strip)
+        d = FLASH_BALL_D
+        ball = QRect(cx - d // 2, strip_top - d, d, d)
+        painter.setBrush(QColor(FLASH_BALL_COLOR))
+        painter.drawEllipse(ball)
+        painter.restore()
+        # Larger hit targets for the tiny visuals; keyed by effect id (many per clip).
+        self._flash_ball_rects[effect_id] = ball.adjusted(-5, -5, 5, 5)
+        self._flash_strip_rects[effect_id] = strip.adjusted(-4, 0, 4, 0)
+        self._flash_meta[effect_id] = (clip_id, clip_start_ms, dur)
+
+    def _hit_flash_marker(self, x: int, y: int) -> str | None:
+        """Return effect_id under the cursor (ball preferred over strip)."""
+        for eid, rect in self._flash_ball_rects.items():
+            if rect.contains(x, y):
+                return eid
+        for eid, rect in self._flash_strip_rects.items():
+            if rect.contains(x, y):
+                return eid
+        return None
+
+    def _arm_flash_tip(self, effect_id: str) -> None:
+        if self._drag_flash:
+            return
+        if effect_id == self._flash_tip_effect and self._flash_tip_timer.isActive():
+            return
+        if effect_id != self._flash_tip_effect:
+            QToolTip.hideText()
+        self._flash_tip_effect = effect_id
+        self._flash_tip_timer.start()
+
+    def _clear_flash_tip(self) -> None:
+        self._flash_tip_timer.stop()
+        self._flash_tip_effect = ""
+        QToolTip.hideText()
+
+    def _show_flash_tip(self) -> None:
+        if not self._flash_tip_effect or self._drag_flash:
+            return
+        # Tip only when still hovering the red ball (not the whole strip).
+        rect = self._flash_ball_rects.get(self._flash_tip_effect)
+        if rect is None or rect.isNull():
+            return
+        cursor = self.mapFromGlobal(self.cursor().pos())
+        if not rect.contains(cursor):
+            return
+        pos = self.mapToGlobal(rect.center())
+        QToolTip.showText(pos, FLASH_TIP_TEXT, self, rect, 4000)
+
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -786,6 +892,9 @@ class TimelineWidget(QWidget):
 
         self._position_cover_btn()
         self._mask_badge_rects = {}
+        self._flash_ball_rects = {}
+        self._flash_strip_rects = {}
+        self._flash_meta = {}
 
         # Clip everything to rounded corners of the scroll block
         round_path = QPainterPath()
@@ -876,6 +985,20 @@ class TimelineWidget(QWidget):
                 self._draw_audio_clip(painter, clip, acc, x1, x2_draw, audio_top)
                 if has_tr:
                     transition_joins.append((clip.id, x2))
+                for fx in getattr(clip, "photo_flash_effects", lambda **_k: [])(
+                    enabled_only=True
+                ):
+                    self._draw_photo_flash_marker(
+                        painter,
+                        clip_id=clip.id,
+                        effect_id=fx.id,
+                        clip_start_ms=acc,
+                        clip_dur_ms=dur,
+                        at_ms=int(getattr(fx, "at_ms", 0) or 0),
+                        x1=x1,
+                        x2=x2_draw,
+                        lane_top=lane_top,
+                    )
             acc += dur
 
         # Draw overlays after clips so gold sits on top of both neighboring edges.
@@ -1128,6 +1251,25 @@ class TimelineWidget(QWidget):
             self._start_playhead_scrub(ms)
             return
 
+        # Photo-flash vertical scrubber — drag horizontally to a second.
+        flash_eid = self._hit_flash_marker(x, y)
+        if flash_eid:
+            meta = self._flash_meta.get(flash_eid)
+            if meta is not None:
+                clip_id, clip_start, clip_dur = meta
+                self._clear_flash_tip()
+                self._drag_flash = True
+                self._flash_drag_clip = clip_id
+                self._flash_drag_effect = flash_eid
+                self._flash_drag_start_ms = clip_start
+                self._flash_drag_dur = clip_dur
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+                self.flash_edit_started.emit(clip_id, flash_eid)
+                at = max(0, min(clip_dur - 1, self.x_to_ms(x) - clip_start))
+                self.flash_dragged.emit(clip_id, flash_eid, at)
+                self.update()
+                return
+
         # Mask badge: drag to move, Ctrl+drag to copy onto another clip
         badge_hit = self._hit_mask_badge(x, y)
         if badge_hit:
@@ -1217,6 +1359,13 @@ class TimelineWidget(QWidget):
         x = int(event.position().x())
         y = int(event.position().y())
         ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        if self._drag_flash:
+            dur = max(1, int(self._flash_drag_dur))
+            at = max(0, min(dur - 1, self.x_to_ms(x) - int(self._flash_drag_start_ms)))
+            self.flash_dragged.emit(self._flash_drag_clip, self._flash_drag_effect, at)
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            self.update()
+            return
         if self._marquee:
             self._marquee_current = QPoint(max(GUTTER_W, x), y)
             self.project.set_selection(self._clips_in_marquee())
@@ -1260,7 +1409,18 @@ class TimelineWidget(QWidget):
             self._drop_index = self._insert_index_at_x(x)
             self.update()
             return
-        if self._hit_mask_badge(x, y):
+        flash_eid = self._hit_flash_marker(x, y)
+        if flash_eid:
+            ball = self._flash_ball_rects.get(flash_eid)
+            if ball is not None and ball.contains(x, y):
+                self._arm_flash_tip(flash_eid)
+            else:
+                self._clear_flash_tip()
+        else:
+            self._clear_flash_tip()
+        if flash_eid:
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif self._hit_mask_badge(x, y):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         elif self._hit_transition_handle(x, y):
             self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -1322,6 +1482,19 @@ class TimelineWidget(QWidget):
             self.unsetCursor()
             self.update()
             return
+        if self._drag_flash:
+            x = int(event.position().x())
+            dur = max(1, int(self._flash_drag_dur))
+            at = max(0, min(dur - 1, self.x_to_ms(x) - int(self._flash_drag_start_ms)))
+            self.flash_dragged.emit(self._flash_drag_clip, self._flash_drag_effect, at)
+            self._drag_flash = False
+            self._flash_drag_clip = ""
+            self._flash_drag_effect = ""
+            self._flash_drag_start_ms = 0
+            self._flash_drag_dur = 0
+            self.unsetCursor()
+            self.update()
+            return
         if self._drag_volume:
             y = int(event.position().y())
             if self._volume_clip_id:
@@ -1359,11 +1532,13 @@ class TimelineWidget(QWidget):
         self.update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        self._clear_flash_tip()
         if (
             not self._drag_playhead
             and not self._drag_volume
             and not self._drag_clips
             and not self._drag_mask
+            and not self._drag_flash
             and not self._marquee
         ):
             self.unsetCursor()

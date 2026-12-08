@@ -177,14 +177,22 @@ def filmstrip_dir_for(source: str) -> Path:
     return _cache_root() / digest
 
 
-def _run(cmd: list[str]) -> int:
+_EXTRACT_TIMEOUT_SEC = 20
+
+
+def _run(cmd: list[str], *, timeout: float = _EXTRACT_TIMEOUT_SEC) -> int:
     kwargs: dict = {}
     if sys.platform == "win32":
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         kwargs["startupinfo"] = startup
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(cmd, capture_output=True, **kwargs).returncode
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, timeout=timeout, **kwargs
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return 124
 
 
 def extract_thumb(decode_path: str, time_ms: int, out_path: Path) -> bool:
@@ -272,10 +280,13 @@ class FilmstripStore(QObject):
         self._decode: dict[str, str] = {}
         self._duration: dict[str, int] = {}
         self._pending: set[tuple[str, int]] = set()
+        self._failed: dict[tuple[str, int], int] = {}  # key → fail count
         self._active_jobs = 0
         self._queue: list[tuple[str, str, int]] = []
         self._defer_extracts = False
-        self._pool = QThreadPool.globalInstance()
+        # Own pool so proxy/waveform work cannot starve timeline thumbs.
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(_MAX_JOBS)
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(RESIZE_RENDER_DELAY_MS)
@@ -292,22 +303,27 @@ class FilmstripStore(QObject):
         # Repaint timelines so missing cells enqueue now.
         self.updated.emit("")
 
-    def ensure(self, source: str, decode_path: str) -> None:
-        """Register source + decode path; prefetch the true first frame."""
+    def ensure(
+        self, source: str, decode_path: str, *, warm_first: bool = True
+    ) -> None:
+        """Register source + decode path; optionally prefetch the first frame."""
         source = str(Path(source).resolve())
         if not Path(decode_path).is_file():
             decode_path = source
         if not Path(decode_path).is_file():
             return
         self._decode[source] = str(Path(decode_path).resolve())
+        # New decode path (e.g. proxy ready) → allow retries of prior failures.
+        self._failed = {k: v for k, v in self._failed.items() if k[0] != source}
         out = filmstrip_dir_for(source)
         out.mkdir(parents=True, exist_ok=True)
         self._dirs[source] = out
         if source not in self._duration:
             dur = probe_duration_ms(self._decode[source])
             self._duration[source] = max(1, int(dur) or 1)
-        # Always warm the first frame of the file (t=0).
-        self.pixmap_at(source, 0, exact=True, allow_disk=True)
+        if warm_first:
+            # Warm the first frame of the file (t=0).
+            self.pixmap_at(source, 0, exact=True, allow_disk=True)
         self.build_finished.emit(source, str(out))
         self.updated.emit(source)
 
@@ -328,6 +344,7 @@ class FilmstripStore(QObject):
         times_ms: list[int],
         *,
         allow_disk: bool = True,
+        enqueue: bool = True,
         sticky_first: int = 0,
         sticky_frames: int = STICKY_TOLERANCE_FRAMES,
     ) -> None:
@@ -339,10 +356,17 @@ class FilmstripStore(QObject):
                     t,
                     exact=True,
                     allow_disk=allow_disk,
+                    enqueue=enqueue,
                     reuse_within_frames=sticky_frames,
                 )
             else:
-                self.pixmap_at(source, t, exact=True, allow_disk=allow_disk)
+                self.pixmap_at(
+                    source,
+                    t,
+                    exact=True,
+                    allow_disk=allow_disk,
+                    enqueue=enqueue,
+                )
 
     def has_cached(self, source: str, time_ms: int) -> bool:
         source = str(Path(source).resolve())
@@ -445,13 +469,16 @@ class FilmstripStore(QObject):
         return None
 
     def _enqueue(self, source: str, decode_path: str, time_ms: int) -> None:
-        job = (source, time_ms)
+        job = (source, int(time_ms))
         if job in self._pending:
+            return
+        fails = int(self._failed.get(job, 0))
+        if fails >= 3:
             return
         if not Path(decode_path).is_file():
             return
         self._pending.add(job)
-        self._queue.append((source, decode_path, time_ms))
+        self._queue.append((source, decode_path, int(time_ms)))
         self._pump()
 
     def _pump(self) -> None:
@@ -462,14 +489,20 @@ class FilmstripStore(QObject):
 
     def _on_frame_ready(self, source: str, time_ms: int, path: str) -> None:
         self._active_jobs = max(0, self._active_jobs - 1)
+        key = (str(Path(source).resolve()), int(time_ms))
+        self._pending.discard(key)
+        # Also clear pending under the raw source string from the worker.
         self._pending.discard((source, int(time_ms)))
         if path:
-            key = (source, int(time_ms))
+            self._failed.pop(key, None)
+            self._failed.pop((source, int(time_ms)), None)
             img = QImage(path)
             if not img.isNull():
                 self._pix[key] = QPixmap.fromImage(img)
                 self._trim_cache()
             self.updated.emit(source)
+        else:
+            self._failed[key] = int(self._failed.get(key, 0)) + 1
         self._pump()
 
     def _trim_cache(self) -> None:
